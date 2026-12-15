@@ -119,7 +119,7 @@ dialog::backdrop { background: #0f172a88; }
 .row-btns { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
 .row-btns.end { justify-content: flex-end; }
 
-.toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(120px); background: var(--ink); color: #fff; padding: 12px 20px; border-radius: 14px; font-weight: 600; transition: .25s; z-index: 50; max-width: 92vw; }
+.toast { position: fixed; left: 50%; top: 70px; transform: translateX(-50%) translateY(-160px); background: var(--ink); color: #fff; padding: 12px 20px; border-radius: 14px; font-weight: 600; transition: .25s; z-index: 50; max-width: 92vw; }
 .toast.show { transform: translateX(-50%) translateY(0); }
 .toast.ok { background: var(--ok); } .toast.bad { background: var(--bad); }
 

@@ -97,11 +97,19 @@ async function startApp() {
       faceapi.nets.faceLandmark68Net.loadFromUri('models'),
       faceapi.nets.faceRecognitionNet.loadFromUri('models'),
     ]);
+  } catch (e) {
+    console.error(e);
+    $('#camStatus').textContent = 'โหลดโมเดลจำหน้าไม่สำเร็จ — รีเฟรชหน้า หรือใช้ช่องค้นหาแทน';
+    return;
+  }
+  try {
     await startCamera();
     loop();
   } catch (e) {
     console.error(e);
-    $('#camStatus').textContent = 'เปิดกล้อง/โมเดลไม่สำเร็จ — ใช้ช่องค้นหาแทนได้';
+    $('#camStatus').textContent = e && e.name === 'NotAllowedError'
+      ? 'ไม่ได้รับอนุญาตให้ใช้กล้อง — กดไอคอนกล้องที่แถบที่อยู่เพื่ออนุญาต'
+      : 'ไม่พบกล้อง — ต่อกล้องแล้วรีเฟรช หรือใช้ช่องค้นหาแทน';
   }
 }
 
