@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>ห้องพยาบาล · โรงเรียนนิคมวิทยา</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ล็อกหน้าจอ -->
+<section id="lock" class="lock">
+  <div class="lock-card">
+    <div class="logo">✚</div>
+    <h1>ระบบห้องพยาบาล</h1>
+    <p class="muted">โรงเรียนนิคมวิทยา · สแกนใบหน้าเข้า-ออก</p>
+    <form id="lockForm">
+      <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="รหัสผ่านเข้าระบบ" required>
+      <label class="check"><input type="checkbox" id="rememberPin"> จดจำบนเครื่องนี้</label>
+      <button class="btn primary big" type="submit">เข้าสู่ระบบ</button>
+      <p id="lockMsg" class="msg"></p>
+    </form>
+  </div>
+</section>
+
+<!-- แอปหลัก -->
+<main id="app" class="app hidden">
+  <header class="top">
+    <div class="brand"><span class="logo sm">✚</span> ห้องพยาบาล <span class="muted">นิคมวิทยา</span></div>
+    <div class="top-right">
+      <span id="syncBadge" class="badge">—</span>
+      <span id="clock" class="clock"></span>
+      <button class="btn ghost" id="btnSettings" title="ตั้งค่า">⚙ ตั้งค่า</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <!-- ซ้าย: กล้อง -->
+    <section class="panel cam-panel">
+      <div class="cam-wrap">
+        <video id="video" autoplay muted playsinline></video>
+        <canvas id="overlay"></canvas>
+        <div id="camStatus" class="cam-status">กำลังเปิดกล้อง…</div>
+      </div>
+      <div class="cam-tools">
+        <button class="btn" id="btnFlip">🔄 สลับกล้อง</button>
+        <button class="btn" id="btnPause">⏸ หยุดสแกน</button>
+        <div class="search">
+          <input id="search" placeholder="🔍 ค้นหาชื่อ / เลขประจำตัว (กรณีสแกนไม่ได้)">
+          <div id="searchResults" class="search-results hidden"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ขวา: นักเรียนที่ระบุได้ + ฟอร์ม -->
+    <section class="panel form-panel">
+      <div id="idle" class="idle">
+        <div class="idle-icon">🙂</div>
+        <p>ให้นักเรียนมองกล้อง<br><span class="muted">ระบบจะแสดงชื่อเมื่อจำหน้าได้</span></p>
+      </div>
+
+      <div id="studentBox" class="hidden">
+        <div class="student">
+          <img id="stPhoto" alt="">
+          <div>
+            <div id="stName" class="st-name"></div>
+            <div id="stMeta" class="muted"></div>
+            <div id="stMatch" class="match"></div>
+          </div>
+          <button class="btn ghost close" id="btnClear" title="ยกเลิก">✕</button>
+        </div>
+
+        <div id="altBox" class="alt-box hidden">
+          <div class="muted small">ไม่ใช่คนนี้? หน้าคล้าย:</div>
+          <div id="altList" class="alt-list"></div>
+        </div>
+
+        <div id="restingNotice" class="resting-notice hidden">
+          <div>🛏 กำลังนอนพักอยู่ ตั้งแต่ <b id="restSince"></b> (<span id="restDur"></span>)</div>
+          <button class="btn success big" id="btnCheckoutCurrent">✅ บันทึกออกจากห้องพยาบาล</button>
+        </div>
+
+        <form id="recForm">
+          <div class="label">มาทำอะไร (เลือกได้หลายอย่าง)</div>
+          <div class="types">
+            <label class="type"><input type="checkbox" name="type" value="นอนพัก"><span>🛏<b>นอนพัก</b></span></label>
+            <label class="type"><input type="checkbox" name="type" value="รับยา"><span>💊<b>รับยา</b></span></label>
+            <label class="type"><input type="checkbox" name="type" value="ทำแผล"><span>🩹<b>ทำแผล</b></span></label>
+            <label class="type"><input type="checkbox" name="type" value="วัดไข้/ความดัน"><span>🌡<b>วัดไข้/ความดัน</b></span></label>
+          </div>
+
+          <label class="label" for="symptom">อาการ / สาเหตุ</label>
+          <div class="chips" data-target="symptom">
+            <button type="button">ปวดหัว</button><button type="button">ปวดท้อง</button><button type="button">ปวดประจำเดือน</button>
+            <button type="button">มีไข้</button><button type="button">เวียนหัว</button><button type="button">หวัด/ไอ</button>
+            <button type="button">ท้องเสีย</button><button type="button">แผลถลอก</button><button type="button">อุบัติเหตุกีฬา</button>
+          </div>
+          <input id="symptom" placeholder="พิมพ์อาการเพิ่มเติม">
+
+          <div id="medBox" class="hidden">
+            <label class="label" for="medicine">ยาที่ได้รับ</label>
+            <div class="chips" data-target="medicine">
+              <button type="button">พาราเซตามอล</button><button type="button">ยาธาตุน้ำขาว</button><button type="button">ผงเกลือแร่ ORS</button>
+              <button type="button">ยาแก้แพ้ (คลอเฟนิรามีน)</button><button type="button">ยาหม่อง</button><button type="button">ยาดม</button>
+              <button type="button">ยาแก้เมารถ</button><button type="button">บุสโคพาน</button>
+            </div>
+            <input id="medicine" placeholder="ชื่อยา / จำนวน (เช่น พาราเซตามอล 500mg 2 เม็ด)">
+          </div>
+
+          <div id="vitalBox" class="row2 hidden">
+            <div><label class="label" for="temp">อุณหภูมิ (°C)</label><input id="temp" type="number" step="0.1" min="30" max="45" inputmode="decimal" placeholder="36.5"></div>
+            <div><label class="label" for="bp">ความดัน (mmHg)</label><input id="bp" placeholder="120/80"></div>
+          </div>
+
+          <div class="label">การส่งต่อ / แจ้ง</div>
+          <div class="refs">
+            <label class="check"><input type="checkbox" name="ref" value="แจ้งผู้ปกครอง"> แจ้งผู้ปกครอง</label>
+            <label class="check"><input type="checkbox" name="ref" value="ผู้ปกครองมารับกลับบ้าน"> ผู้ปกครองมารับกลับบ้าน</label>
+            <label class="check"><input type="checkbox" name="ref" value="ส่งต่อโรงพยาบาล"> ส่งต่อโรงพยาบาล</label>
+            <label class="check"><input type="checkbox" name="ref" value="แจ้งครูที่ปรึกษา"> แจ้งครูที่ปรึกษา</label>
+          </div>
+
+          <label class="label" for="note">หมายเหตุ</label>
+          <input id="note" placeholder="(ถ้ามี)">
+
+          <button class="btn primary big" type="submit" id="btnSave">💾 บันทึกลง Google Sheets</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- ล่าง: กำลังนอนพัก + รายการวันนี้ -->
+    <section class="panel list-panel">
+      <div class="list-head"><h2>🛏 กำลังนอนพัก <span id="restCount" class="count">0</span></h2></div>
+      <div id="restList" class="rest-list"><p class="muted empty">ไม่มีนักเรียนนอนพัก</p></div>
+      <div class="list-head"><h2>📋 รายการวันนี้ <span id="todayCount" class="count">0</span></h2>
+        <span id="queueInfo" class="muted"></span></div>
+      <div id="todayList" class="today-list"></div>
+    </section>
+  </div>
+</main>
+
+<!-- ตั้งค่า -->
+<dialog id="settings">
+  <form method="dialog" class="settings">
+    <h2>⚙ ตั้งค่า</h2>
+    <label class="label" for="cfgUrl">URL ของ Google Apps Script (ลงท้าย /exec)</label>
+    <input id="cfgUrl" placeholder="https://script.google.com/macros/s/.../exec">
+    <label class="label" for="cfgStaff">ชื่อผู้บันทึก (ครูพยาบาล)</label>
+    <input id="cfgStaff" placeholder="เช่น ครูสมศรี">
+    <label class="label" for="cfgThr">ความเข้มงวดการจำหน้า: <b id="thrVal"></b></label>
+    <input id="cfgThr" type="range" min="0.35" max="0.6" step="0.01">
+    <p class="muted small">ค่าน้อย = เข้มงวด (จำผิดคนน้อย แต่อาจจำไม่ได้บ้าง) · ค่าแนะนำ 0.45</p>
+    <div class="row-btns">
+      <button class="btn" type="button" id="btnTest">ทดสอบการเชื่อมต่อ</button>
+      <button class="btn" type="button" id="btnLogout">ออกจากระบบ</button>
+    </div>
+    <p id="testMsg" class="msg"></p>
+    <div class="row-btns end">
+      <button class="btn primary" value="save" id="btnSaveCfg">บันทึกการตั้งค่า</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
