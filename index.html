@@ -2,170 +2,275 @@
 <html lang="th">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="robots" content="noindex,nofollow">
+<meta name="description" content="ระบบบันทึกเข้า-ออกห้องพยาบาลด้วยการสแกนใบหน้า โรงเรียนนิคมวิทยา">
+<meta name="theme-color" content="#0b5c55">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>ห้องพยาบาล · โรงเรียนนิคมวิทยา</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="modulepreload" href="lib/face-api.esm.js">
 <link rel="stylesheet" href="style.css">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Crect width=%22100%22 height=%22100%22 rx=%2224%22 fill=%22%230f766e%22/%3E%3Cpath d=%22M40 20h20v20h20v20H60v20H40V60H20V40h20z%22 fill=%22white%22/%3E%3C/svg%3E">
 </head>
 <body>
 
+<!-- ไอคอน (เส้น 2px สไตล์ Lucide) -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-cross" viewBox="0 0 24 24"><path d="M10 3h4a1 1 0 0 1 1 1v5h5a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-5v5a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-5H4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h5V4a1 1 0 0 1 1-1z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></symbol>
+    <symbol id="i-bed" viewBox="0 0 24 24"><path d="M2 4v16"/><path d="M2 8h18a2 2 0 0 1 2 2v10"/><path d="M2 17h20"/><path d="M6 8v9"/></symbol>
+    <symbol id="i-pill" viewBox="0 0 24 24"><path d="m10.5 20.5 10-10a4.95 4.95 0 1 0-7-7l-10 10a4.95 4.95 0 1 0 7 7Z"/><path d="m8.5 8.5 7 7"/></symbol>
+    <symbol id="i-bandage" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="6"/><path d="M8 6v12"/><path d="M16 6v12"/><path d="M11 10.5h.01"/><path d="M13 10.5h.01"/><path d="M11 13.5h.01"/><path d="M13 13.5h.01"/></symbol>
+    <symbol id="i-thermo" viewBox="0 0 24 24"><path d="M14 4v10.54a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-flip" viewBox="0 0 24 24"><path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/><path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5"/><circle cx="12" cy="12" r="3"/><path d="m18 22-3-3 3-3"/><path d="m6 2 3 3-3 3"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M8.5 14.5s1.3 1.5 3.5 1.5 3.5-1.5 3.5-1.5"/><path d="M9 9.5h.01"/><path d="M15 9.5h.01"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4"/><path d="M12 16h4"/><path d="M8 11h.01"/><path d="M8 16h.01"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></symbol>
+    <symbol id="i-cloud-off" viewBox="0 0 24 24"><path d="m2 2 20 20"/><path d="M5.78 5.78A7 7 0 0 0 9 19h8.5a4.5 4.5 0 0 0 1.31-.2"/><path d="M21.53 15.56A4.5 4.5 0 0 0 17.5 10h-1.79A7 7 0 0 0 10 5.07"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5"/><path d="M3 21v-5h5"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.8 19.8 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 22V13h6v9"/></symbol>
+    <symbol id="i-hospital" viewBox="0 0 24 24"><path d="M12 6v4"/><path d="M10 8h4"/><path d="M18 12h2a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2"/><path d="M18 22V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v18"/><path d="M10 22v-4h4v4"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4.5"/><path d="M12 16h.01"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-sheet" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 9v12"/></symbol>
+  </defs>
+</svg>
+
 <!-- ล็อกหน้าจอ -->
-<section id="lock" class="lock">
+<section id="lock" class="lock" aria-labelledby="lockTitle">
   <div class="lock-card">
-    <div class="logo">✚</div>
-    <h1>ระบบห้องพยาบาล</h1>
-    <p class="muted">โรงเรียนนิคมวิทยา · สแกนใบหน้าเข้า-ออก</p>
-    <form id="lockForm">
-      <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="รหัสผ่านเข้าระบบ" required>
-      <label class="check"><input type="checkbox" id="rememberPin"> จดจำบนเครื่องนี้</label>
-      <button class="btn primary big" type="submit">เข้าสู่ระบบ</button>
-      <p id="lockMsg" class="msg"></p>
+    <div class="brand-mark lg"><svg><use href="#i-cross"/></svg></div>
+    <h1 id="lockTitle">ห้องพยาบาล</h1>
+    <p class="muted">โรงเรียนนิคมวิทยา · ระบบบันทึกเข้า-ออกด้วยใบหน้า</p>
+    <form id="lockForm" autocomplete="on">
+      <label class="field">
+        <span class="field-label">รหัสผ่าน</span>
+        <span class="input-icon"><svg class="ic"><use href="#i-lock"/></svg>
+          <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="กรอกรหัสผ่าน" required></span>
+      </label>
+      <label class="switch"><input type="checkbox" id="rememberPin" checked><span class="switch-ui"></span>จดจำบนเครื่องนี้</label>
+      <button class="btn primary lg block" type="submit" id="btnUnlock">เข้าสู่ระบบ</button>
+      <p id="lockMsg" class="msg" role="status"></p>
     </form>
   </div>
+  <p class="lock-foot muted">ประมวลผลใบหน้าบนเครื่องนี้เท่านั้น ไม่มีการส่งภาพออกไป</p>
 </section>
 
 <!-- แอปหลัก -->
-<main id="app" class="app hidden">
-  <header class="top">
-    <div class="brand"><span class="logo sm">✚</span> ห้องพยาบาล <span class="muted">นิคมวิทยา</span></div>
-    <div class="top-right">
-      <span id="syncBadge" class="badge">—</span>
+<div id="app" class="app hidden">
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark"><svg><use href="#i-cross"/></svg></span>
+      <div class="brand-text"><b>ห้องพยาบาล</b><small>โรงเรียนนิคมวิทยา</small></div></div>
+    <div class="top-actions">
+      <button id="syncBadge" class="sync" type="button" title="สถานะการเชื่อม Google Sheets"><svg class="ic"><use href="#i-cloud"/></svg><span>—</span></button>
       <span id="clock" class="clock"></span>
-      <button class="btn ghost" id="btnSettings" title="ตั้งค่า">⚙ ตั้งค่า</button>
+      <button class="icon-btn" id="btnSettings" type="button" aria-label="ตั้งค่า"><svg class="ic"><use href="#i-sliders"/></svg></button>
     </div>
   </header>
 
-  <div class="layout">
-    <!-- ซ้าย: กล้อง -->
-    <section class="panel cam-panel">
-      <div class="cam-wrap">
+  <main class="layout">
+    <!-- มุมมองสแกน -->
+    <section class="view view-scan active" data-view="scan" aria-label="สแกนใบหน้า">
+      <div class="cam" id="cam">
         <video id="video" autoplay muted playsinline></video>
         <canvas id="overlay"></canvas>
-        <div id="camStatus" class="cam-status">กำลังเปิดกล้อง…</div>
+        <div class="cam-guide" aria-hidden="true"><i></i><i></i><i></i><i></i><div class="scanline"></div></div>
+        <div class="cam-top">
+          <div id="camStatus" class="cam-status"><span class="dot"></span><span class="txt">กำลังเตรียมระบบ…</span></div>
+          <div class="cam-btns">
+            <button class="glass-btn" id="btnFlip" type="button" aria-label="สลับกล้อง"><svg class="ic"><use href="#i-flip"/></svg></button>
+            <button class="glass-btn" id="btnPause" type="button" aria-label="หยุดสแกน"><svg class="ic"><use href="#i-pause"/></svg></button>
+          </div>
+        </div>
+        <div id="camHint" class="cam-hint">ให้นักเรียนมองกล้อง ใบหน้าอยู่ในกรอบ</div>
       </div>
-      <div class="cam-tools">
-        <button class="btn" id="btnFlip">🔄 สลับกล้อง</button>
-        <button class="btn" id="btnPause">⏸ หยุดสแกน</button>
-        <div class="search">
-          <input id="search" placeholder="🔍 ค้นหาชื่อ / เลขประจำตัว (กรณีสแกนไม่ได้)">
-          <div id="searchResults" class="search-results hidden"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ขวา: นักเรียนที่ระบุได้ + ฟอร์ม -->
-    <section class="panel form-panel">
-      <div id="idle" class="idle">
-        <div class="idle-icon">🙂</div>
-        <p>ให้นักเรียนมองกล้อง<br><span class="muted">ระบบจะแสดงชื่อเมื่อจำหน้าได้</span></p>
-      </div>
-
-      <div id="studentBox" class="hidden">
-        <div class="student">
-          <img id="stPhoto" alt="">
-          <div>
-            <div id="stName" class="st-name"></div>
-            <div id="stMeta" class="muted"></div>
-            <div id="stMatch" class="match"></div>
-          </div>
-          <button class="btn ghost close" id="btnClear" title="ยกเลิก">✕</button>
-        </div>
-
-        <div id="altBox" class="alt-box hidden">
-          <div class="muted small">ไม่ใช่คนนี้? หน้าคล้าย:</div>
-          <div id="altList" class="alt-list"></div>
-        </div>
-
-        <div id="restingNotice" class="resting-notice hidden">
-          <div>🛏 กำลังนอนพักอยู่ ตั้งแต่ <b id="restSince"></b> (<span id="restDur"></span>)</div>
-          <button class="btn success big" id="btnCheckoutCurrent">✅ บันทึกออกจากห้องพยาบาล</button>
-        </div>
-
-        <form id="recForm">
-          <div class="label">มาทำอะไร (เลือกได้หลายอย่าง)</div>
-          <div class="types">
-            <label class="type"><input type="checkbox" name="type" value="นอนพัก"><span>🛏<b>นอนพัก</b></span></label>
-            <label class="type"><input type="checkbox" name="type" value="รับยา"><span>💊<b>รับยา</b></span></label>
-            <label class="type"><input type="checkbox" name="type" value="ทำแผล"><span>🩹<b>ทำแผล</b></span></label>
-            <label class="type"><input type="checkbox" name="type" value="วัดไข้/ความดัน"><span>🌡<b>วัดไข้/ความดัน</b></span></label>
-          </div>
-
-          <label class="label" for="symptom">อาการ / สาเหตุ</label>
-          <div class="chips" data-target="symptom">
-            <button type="button">ปวดหัว</button><button type="button">ปวดท้อง</button><button type="button">ปวดประจำเดือน</button>
-            <button type="button">มีไข้</button><button type="button">เวียนหัว</button><button type="button">หวัด/ไอ</button>
-            <button type="button">ท้องเสีย</button><button type="button">แผลถลอก</button><button type="button">อุบัติเหตุกีฬา</button>
-          </div>
-          <input id="symptom" placeholder="พิมพ์อาการเพิ่มเติม">
-
-          <div id="medBox" class="hidden">
-            <label class="label" for="medicine">ยาที่ได้รับ</label>
-            <div class="chips" data-target="medicine">
-              <button type="button">พาราเซตามอล</button><button type="button">ยาธาตุน้ำขาว</button><button type="button">ผงเกลือแร่ ORS</button>
-              <button type="button">ยาแก้แพ้ (คลอเฟนิรามีน)</button><button type="button">ยาหม่อง</button><button type="button">ยาดม</button>
-              <button type="button">ยาแก้เมารถ</button><button type="button">บุสโคพาน</button>
-            </div>
-            <input id="medicine" placeholder="ชื่อยา / จำนวน (เช่น พาราเซตามอล 500mg 2 เม็ด)">
-          </div>
-
-          <div id="vitalBox" class="row2 hidden">
-            <div><label class="label" for="temp">อุณหภูมิ (°C)</label><input id="temp" type="number" step="0.1" min="30" max="45" inputmode="decimal" placeholder="36.5"></div>
-            <div><label class="label" for="bp">ความดัน (mmHg)</label><input id="bp" placeholder="120/80"></div>
-          </div>
-
-          <div class="label">การส่งต่อ / แจ้ง</div>
-          <div class="refs">
-            <label class="check"><input type="checkbox" name="ref" value="แจ้งผู้ปกครอง"> แจ้งผู้ปกครอง</label>
-            <label class="check"><input type="checkbox" name="ref" value="ผู้ปกครองมารับกลับบ้าน"> ผู้ปกครองมารับกลับบ้าน</label>
-            <label class="check"><input type="checkbox" name="ref" value="ส่งต่อโรงพยาบาล"> ส่งต่อโรงพยาบาล</label>
-            <label class="check"><input type="checkbox" name="ref" value="แจ้งครูที่ปรึกษา"> แจ้งครูที่ปรึกษา</label>
-          </div>
-
-          <label class="label" for="note">หมายเหตุ</label>
-          <input id="note" placeholder="(ถ้ามี)">
-
-          <button class="btn primary big" type="submit" id="btnSave">💾 บันทึกลง Google Sheets</button>
-        </form>
+      <div class="search" id="searchWrap">
+        <span class="input-icon"><svg class="ic"><use href="#i-search"/></svg>
+          <input id="search" type="search" enterkeyhint="search" autocomplete="off" placeholder="ค้นหาชื่อ หรือเลขประจำตัว">
+          <button class="search-clear hidden" id="btnSearchClear" type="button" aria-label="ล้างคำค้น"><svg class="ic"><use href="#i-x"/></svg></button></span>
+        <div id="searchResults" class="search-results hidden" role="listbox"></div>
       </div>
     </section>
 
-    <!-- ล่าง: กำลังนอนพัก + รายการวันนี้ -->
-    <section class="panel list-panel">
-      <div class="list-head"><h2>🛏 กำลังนอนพัก <span id="restCount" class="count">0</span></h2></div>
-      <div id="restList" class="rest-list"><p class="muted empty">ไม่มีนักเรียนนอนพัก</p></div>
-      <div class="list-head"><h2>📋 รายการวันนี้ <span id="todayCount" class="count">0</span></h2>
-        <span id="queueInfo" class="muted"></span></div>
+    <!-- มุมมองนอนพัก -->
+    <section class="view view-rest" data-view="rest" aria-label="กำลังนอนพัก">
+      <div class="section-head">
+        <h2><svg class="ic"><use href="#i-bed"/></svg>กำลังนอนพัก</h2>
+        <span id="restCount" class="count">0</span>
+      </div>
+      <div id="restList" class="rest-list"></div>
+    </section>
+
+    <!-- มุมมองวันนี้ -->
+    <section class="view view-today" data-view="today" aria-label="รายการวันนี้">
+      <div class="section-head">
+        <h2><svg class="ic"><use href="#i-list"/></svg>รายการวันนี้</h2>
+        <div class="head-actions">
+          <button class="text-btn" id="btnExportCsv" type="button"><svg class="ic"><use href="#i-download"/></svg>CSV</button>
+          <button class="text-btn" id="btnRetry" type="button"><svg class="ic"><use href="#i-refresh"/></svg>ซิงก์</button>
+        </div>
+      </div>
+      <div class="stats" id="stats"></div>
       <div id="todayList" class="today-list"></div>
     </section>
-  </div>
-</main>
+
+    <!-- แผงบันทึก (มือถือ = bottom sheet / จอใหญ่ = แผงขวา) -->
+    <aside class="sheet" id="sheet" aria-label="บันทึกข้อมูลนักเรียน">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div id="idle" class="idle">
+        <div class="idle-art"><svg><use href="#i-scan"/></svg></div>
+        <h3>พร้อมสแกน</h3>
+        <p class="muted">ให้นักเรียนมองกล้อง ระบบจะแสดงชื่อเมื่อจำใบหน้าได้<br>หรือค้นหาจากชื่อหรือเลขประจำตัว</p>
+      </div>
+
+      <div id="studentBox" class="student-box hidden">
+        <div class="sheet-scroll">
+          <div class="student">
+            <img id="stPhoto" alt="" width="76" height="76">
+            <div class="student-info">
+              <div id="stName" class="st-name"></div>
+              <div id="stMeta" class="st-meta"></div>
+              <div id="stMatch" class="match"></div>
+            </div>
+            <button class="icon-btn" id="btnClear" type="button" aria-label="ปิด"><svg class="ic"><use href="#i-x"/></svg></button>
+          </div>
+
+          <div id="altBox" class="alt-box hidden">
+            <span class="muted sm">ไม่ใช่คนนี้? ใบหน้าที่คล้ายกัน</span>
+            <div id="altList" class="alt-list"></div>
+          </div>
+
+          <div id="restingNotice" class="notice hidden">
+            <div class="notice-row"><svg class="ic"><use href="#i-clock"/></svg>
+              <div>นอนพักตั้งแต่ <b id="restSince"></b> · <span id="restDur"></span></div></div>
+            <button class="btn success lg block" id="btnCheckoutCurrent" type="button"><svg class="ic"><use href="#i-logout"/></svg>บันทึกออกจากห้องพยาบาล</button>
+            <div class="or"><span>หรือบันทึกรายการเพิ่ม</span></div>
+          </div>
+
+          <form id="recForm" novalidate>
+            <fieldset>
+              <legend>มาห้องพยาบาลเพื่อ</legend>
+              <div class="types">
+                <label class="type"><input type="checkbox" name="type" value="นอนพัก"><span><svg><use href="#i-bed"/></svg>นอนพัก</span></label>
+                <label class="type"><input type="checkbox" name="type" value="รับยา"><span><svg><use href="#i-pill"/></svg>รับยา</span></label>
+                <label class="type"><input type="checkbox" name="type" value="ทำแผล"><span><svg><use href="#i-bandage"/></svg>ทำแผล</span></label>
+                <label class="type"><input type="checkbox" name="type" value="วัดไข้/ความดัน"><span><svg><use href="#i-thermo"/></svg>วัดไข้ · BP</span></label>
+              </div>
+            </fieldset>
+
+            <fieldset>
+              <legend>อาการ / สาเหตุ</legend>
+              <div class="chips" data-target="symptom">
+                <button type="button">ปวดศีรษะ</button><button type="button">ปวดท้อง</button><button type="button">ปวดประจำเดือน</button>
+                <button type="button">มีไข้</button><button type="button">เวียนศีรษะ</button><button type="button">หวัด / ไอ</button>
+                <button type="button">ท้องเสีย</button><button type="button">คลื่นไส้</button><button type="button">แผลถลอก</button>
+                <button type="button">บาดเจ็บจากกีฬา</button><button type="button">ผื่นคัน</button>
+              </div>
+              <input id="symptom" class="input" autocomplete="off" placeholder="รายละเอียดเพิ่มเติม">
+            </fieldset>
+
+            <fieldset id="medBox" class="reveal">
+              <legend>ยาที่ได้รับ</legend>
+              <div class="chips" data-target="medicine">
+                <button type="button">พาราเซตามอล 500 mg</button><button type="button">ยาธาตุน้ำขาว</button><button type="button">ผงเกลือแร่ ORS</button>
+                <button type="button">คลอเฟนิรามีน</button><button type="button">บุสโคพาน</button><button type="button">ยาแก้เมารถ</button>
+                <button type="button">ยาหม่อง</button><button type="button">ยาดม</button><button type="button">เบตาดีน</button>
+              </div>
+              <input id="medicine" class="input" autocomplete="off" placeholder="ชื่อยา และจำนวน เช่น 2 เม็ด">
+            </fieldset>
+
+            <fieldset id="vitalBox" class="reveal">
+              <legend>สัญญาณชีพ</legend>
+              <div class="vitals">
+                <label class="field"><span class="field-label">อุณหภูมิ</span>
+                  <span class="unit-input"><input id="temp" class="input" type="number" step="0.1" min="30" max="45" inputmode="decimal" placeholder="36.5"><i>°C</i></span></label>
+                <label class="field"><span class="field-label">ความดัน</span>
+                  <span class="bp"><input id="bpSys" class="input" type="number" inputmode="numeric" min="50" max="250" placeholder="120"><b>/</b><input id="bpDia" class="input" type="number" inputmode="numeric" min="30" max="160" placeholder="80"><i>mmHg</i></span></label>
+              </div>
+              <p id="vitalWarn" class="warn hidden"></p>
+            </fieldset>
+
+            <fieldset>
+              <legend>การส่งต่อ / แจ้ง</legend>
+              <div class="refs">
+                <label class="ref"><input type="checkbox" name="ref" value="แจ้งผู้ปกครอง"><span><svg class="ic"><use href="#i-phone"/></svg>แจ้งผู้ปกครอง</span></label>
+                <label class="ref"><input type="checkbox" name="ref" value="ผู้ปกครองรับกลับบ้าน"><span><svg class="ic"><use href="#i-home"/></svg>รับกลับบ้าน</span></label>
+                <label class="ref"><input type="checkbox" name="ref" value="ส่งต่อโรงพยาบาล"><span><svg class="ic"><use href="#i-hospital"/></svg>ส่งโรงพยาบาล</span></label>
+                <label class="ref"><input type="checkbox" name="ref" value="แจ้งครูที่ปรึกษา"><span><svg class="ic"><use href="#i-user"/></svg>แจ้งครูที่ปรึกษา</span></label>
+              </div>
+            </fieldset>
+
+            <fieldset>
+              <legend>หมายเหตุ</legend>
+              <input id="note" class="input" autocomplete="off" placeholder="ถ้ามี">
+            </fieldset>
+          </form>
+        </div>
+        <div class="sheet-foot">
+          <button class="btn primary lg block" type="submit" form="recForm" id="btnSave"><svg class="ic"><use href="#i-save"/></svg>บันทึกข้อมูล</button>
+        </div>
+      </div>
+    </aside>
+    <div class="sheet-backdrop" id="sheetBackdrop"></div>
+  </main>
+
+  <!-- แถบเมนูล่าง (มือถือ) -->
+  <nav class="tabbar" aria-label="เมนูหลัก">
+    <button class="tab active" data-tab="scan" type="button"><svg class="ic"><use href="#i-scan"/></svg><span>สแกน</span></button>
+    <button class="tab" data-tab="rest" type="button"><svg class="ic"><use href="#i-bed"/></svg><span>นอนพัก</span><b class="tab-badge hidden" id="tabRestBadge">0</b></button>
+    <button class="tab" data-tab="today" type="button"><svg class="ic"><use href="#i-list"/></svg><span>วันนี้</span><b class="tab-badge muted-badge hidden" id="tabTodayBadge">0</b></button>
+  </nav>
+</div>
 
 <!-- ตั้งค่า -->
-<dialog id="settings">
+<dialog id="settings" aria-labelledby="setTitle">
   <form method="dialog" class="settings">
-    <h2>⚙ ตั้งค่า</h2>
-    <label class="label" for="cfgUrl">URL ของ Google Apps Script (ลงท้าย /exec)</label>
-    <input id="cfgUrl" placeholder="https://script.google.com/macros/s/.../exec">
-    <label class="label" for="cfgStaff">ชื่อผู้บันทึก (ครูพยาบาล)</label>
-    <input id="cfgStaff" placeholder="เช่น ครูสมศรี">
-    <label class="label" for="cfgThr">ความเข้มงวดการจำหน้า: <b id="thrVal"></b></label>
-    <input id="cfgThr" type="range" min="0.35" max="0.6" step="0.01">
-    <p class="muted small">ค่าน้อย = เข้มงวด (จำผิดคนน้อย แต่อาจจำไม่ได้บ้าง) · ค่าแนะนำ 0.45</p>
-    <div class="row-btns">
-      <button class="btn" type="button" id="btnTest">ทดสอบการเชื่อมต่อ</button>
-      <button class="btn" type="button" id="btnLogout">ออกจากระบบ</button>
-    </div>
-    <p id="testMsg" class="msg"></p>
-    <div class="row-btns end">
-      <button class="btn primary" value="save" id="btnSaveCfg">บันทึกการตั้งค่า</button>
+    <div class="dlg-head"><h2 id="setTitle">ตั้งค่า</h2>
+      <button class="icon-btn" value="cancel" aria-label="ปิด"><svg class="ic"><use href="#i-x"/></svg></button></div>
+
+    <label class="field"><span class="field-label">URL ของ Google Apps Script</span>
+      <span class="input-icon"><svg class="ic"><use href="#i-sheet"/></svg>
+        <input id="cfgUrl" type="url" placeholder="https://script.google.com/macros/s/…/exec"></span></label>
+    <div class="row-btns"><button class="btn sm" type="button" id="btnTest">ทดสอบการเชื่อมต่อ</button><span id="testMsg" class="msg"></span></div>
+
+    <label class="field"><span class="field-label">ชื่อผู้บันทึก</span>
+      <span class="input-icon"><svg class="ic"><use href="#i-user"/></svg>
+        <input id="cfgStaff" placeholder="เช่น ครูสมศรี"></span></label>
+
+    <label class="field"><span class="field-label">ความเข้มงวดในการจำใบหน้า <b id="thrVal"></b></span>
+      <input id="cfgThr" type="range" min="0.35" max="0.6" step="0.01"></label>
+    <p class="muted sm">ค่ายิ่งน้อยยิ่งเข้มงวด ระบบจะจำผิดคนน้อยลง แต่อาจจำไม่ได้บ้าง ค่าแนะนำคือ 0.45</p>
+
+    <label class="switch"><input type="checkbox" id="cfgSound"><span class="switch-ui"></span>เสียงและการสั่นเมื่อจำใบหน้าได้</label>
+    <label class="switch"><input type="checkbox" id="cfgLite"><span class="switch-ui"></span>โหมดประหยัด (เครื่องรุ่นเก่า หรือแบตเตอรี่ต่ำ)</label>
+
+    <div class="dlg-foot">
+      <button class="btn ghost danger" type="button" id="btnLogout"><svg class="ic"><use href="#i-logout"/></svg>ออกจากระบบ</button>
+      <button class="btn primary" value="save" id="btnSaveCfg">บันทึก</button>
     </div>
   </form>
 </dialog>
 
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"><svg class="ic"><use href="#i-check"/></svg><span></span></div>
 
 <script type="module" src="app.js"></script>
 </body>
