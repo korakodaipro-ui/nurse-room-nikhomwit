@@ -306,14 +306,14 @@ function computeCohortTNorm(centroids, hasVec, count) {
   std.fill(0.08);
   const active = [];
   for (let i = 0; i < count; i++) if (hasVec[i]) active.push(i);
-  if (active.length < 3) return { mean, std };
+  const mLen = active.length;
+  if (mLen < 3) return { mean, std };
 
-  for (let a = 0; a < active.length; a++) {
-    const i = active[a];
-    const bi = i * DIM;
-    let s = 0, s2 = 0, n = 0;
-    for (let b = 0; b < active.length; b++) {
-      if (a === b) continue;
+  const sums = new Float64Array(mLen);
+  const sum2s = new Float64Array(mLen);
+  for (let a = 0; a < mLen; a++) {
+    const bi = active[a] * DIM;
+    for (let b = a + 1; b < mLen; b++) {
       const bj = active[b] * DIM;
       let dot = 0;
       for (let k = 0; k < DIM; k += 4) {
@@ -322,13 +322,17 @@ function computeCohortTNorm(centroids, hasVec, count) {
           + centroids[bi + k + 2] * centroids[bj + k + 2]
           + centroids[bi + k + 3] * centroids[bj + k + 3];
       }
-      s += dot;
-      s2 += dot * dot;
-      n++;
+      const d2 = dot * dot;
+      sums[a] += dot; sum2s[a] += d2;
+      sums[b] += dot; sum2s[b] += d2;
     }
-    const m = s / n;
+  }
+  const n = mLen - 1;
+  for (let a = 0; a < mLen; a++) {
+    const i = active[a];
+    const m = sums[a] / n;
     mean[i] = m;
-    std[i] = Math.sqrt(Math.max(0.0016, s2 / n - m * m));
+    std[i] = Math.sqrt(Math.max(0.0016, sum2s[a] / n - m * m));
   }
   return { mean, std };
 }
@@ -521,12 +525,14 @@ let scanning = true;
 let facing = 'user';
 let stream = null;
 let modelsReady = false;
+let detectorReady = false;
 let cameraReady = false;
 let ssdNetReady = false;
 let tinyNetReady = false;
 let exprNetReady = false;
 let tfBackendMode = 'webgl';
-let runtimeLiteDetector = false;
+const isTouchMobile = () => (window.matchMedia?.('(pointer: coarse)')?.matches || navigator.maxTouchPoints > 0 || window.innerWidth < 820);
+let runtimeLiteDetector = isTouchMobile();
 let slowDetStreak = 0;
 let emptyBrightFrames = 0;
 let detCycle = 0;
@@ -541,6 +547,7 @@ let prevCenter = null;
 let emptyFrames = 0;
 let arcSess = null;
 let lm106Sess = null;
+let bgEnhanceStarted = false;
 
 function isInAppBrowser() {
   const ua = navigator.userAgent || '';
@@ -578,7 +585,6 @@ async function ensureHealthyTfBackend() {
     if (!tf) return;
     await tf.ready();
     tfBackendMode = tf.getBackend ? tf.getBackend() : 'webgl';
-    // Quick 5ms numerical sanity check: catches Mali/PowerVR/older iOS WebGL float16 NaN bugs before scanning starts
     const val = tf.tidy(() => {
       const a = tf.tensor2d([[1, 2]], [1, 2]);
       const b = tf.tensor2d([[3], [4]], [2, 1]);
@@ -684,8 +690,36 @@ function geoDistance(a, b) {
   return Math.sqrt(sum);
 }
 
-/* ---------- Progressive Low-RAM Model Loader (works on budget Android, older iPhones, and desktop) ---------- */
+/* ---------- 3-Stage Fast-Boot Model Loader ----------
+   Stage 0 (<0.5s): TinyFaceDetector (189KB) + 68-pt Landmarks (349KB) -> INSTANT live biometric wireframe
+   Stage 1 (~1.5s, 0.2s cached): ArcFace w600k_mbf.onnx in parallel -> INSTANT face recognition
+   Stage 2 (background, zero blocking): 2d106det.onnx (106-pt) + Expression + optional desktop SSD */
 let modelsPromise = null;
+function loadBackgroundEnhancements() {
+  if (bgEnhanceStarted) return;
+  bgEnhanceStarted = true;
+  setTimeout(async () => {
+    try {
+      const lm106Url = new URL('./models/2d106det.onnx', window.location.href).href;
+      lm106Sess = await ort.InferenceSession.create(lm106Url, { executionProviders: ['wasm'] });
+    } catch (err) {
+      console.warn('106-pt background load optional fallback to 68-pt:', err);
+      lm106Sess = null;
+    }
+    try {
+      await faceapi.nets.faceExpressionNet.loadFromUri('models');
+      exprNetReady = true;
+    } catch { exprNetReady = false; }
+    // Load heavy 5.4MB SSD only on desktop/high-RAM devices so mobile stays ultra-fast & cool
+    if (!isTouchMobile() && tfBackendMode !== 'cpu' && (navigator.deviceMemory || 8) >= 4) {
+      try {
+        await faceapi.nets.ssdMobilenetv1.loadFromUri('models');
+        ssdNetReady = true;
+      } catch { ssdNetReady = false; }
+    }
+  }, 80);
+}
+
 function preloadModels() {
   if (modelsReady && arcSess) return Promise.resolve();
   if (!modelsPromise) {
@@ -693,63 +727,37 @@ function preloadModels() {
       try {
         await ensureHealthyTfBackend();
         const memGb = navigator.deviceMemory || 4;
-        if (memGb <= 3) runtimeLiteDetector = true;
+        if (memGb <= 4 || isTouchMobile()) runtimeLiteDetector = true;
 
-        // 1) Core lightweight detector + 68-pt landmarks first (fast & low peak RAM)
-        await faceapi.nets.tinyFaceDetector.loadFromUri('models');
-        tinyNetReady = true;
-        await faceapi.nets.faceLandmark68Net.loadFromUri('models');
-
-        // 2) Essential ArcFace 512-d ONNX session (try SIMD first, fall back cleanly if needed)
-        const arcUrl = new URL('./models/w600k_mbf.onnx', window.location.href).href;
-        try {
-          arcSess = await ort.InferenceSession.create(arcUrl, { executionProviders: ['wasm'] });
-        } catch (err) {
-          console.warn('ArcFace SIMD init failed, retrying safe WASM:', err);
-          ort.env.wasm.simd = false;
-          arcSess = await ort.InferenceSession.create(arcUrl, { executionProviders: ['wasm'] });
-        }
-
-        // 3) High-detail optional models loaded sequentially so low-RAM phones never spike OOM
-        try {
-          const lm106Url = new URL('./models/2d106det.onnx', window.location.href).href;
-          lm106Sess = await ort.InferenceSession.create(lm106Url, { executionProviders: ['wasm'] });
-        } catch (err) {
-          console.warn('106-pt model optional fallback to 68-pt:', err);
-          lm106Sess = null;
-        }
-
-        if (tfBackendMode !== 'cpu') {
-          try {
-            await faceapi.nets.ssdMobilenetv1.loadFromUri('models');
-            ssdNetReady = true;
-          } catch (err) {
-            console.warn('SSD optional fallback to TinyFaceDetector:', err);
-            ssdNetReady = false;
+        // Kick off Stage 0 (540KB total) AND Stage 1 (ArcFace 512-d) IN PARALLEL
+        const stage0 = Promise.all([
+          faceapi.nets.tinyFaceDetector.loadFromUri('models').then(() => { tinyNetReady = true; }),
+          faceapi.nets.faceLandmark68Net.loadFromUri('models'),
+        ]).then(() => {
+          detectorReady = true;
+          if (cameraReady) {
+            setCamStatus(modelsReady ? 'พร้อมสแกนโครงหน้าอัตโนมัติ' : 'ตรวจโครงหน้าแล้ว · กำลังเปิดระบบจดจำ…', 'live');
+            ensureScanLoop();
           }
-        }
+        });
 
-        try {
-          await faceapi.nets.faceExpressionNet.loadFromUri('models');
-          exprNetReady = true;
-        } catch (err) {
-          console.warn('Expression net optional fallback:', err);
-          exprNetReady = false;
-        }
+        const arcUrl = new URL('./models/w600k_mbf.onnx', window.location.href).href;
+        const stage1 = ort.InferenceSession.create(arcUrl, { executionProviders: ['wasm'] })
+          .catch(async (err) => {
+            console.warn('ArcFace SIMD init failed, retrying safe WASM:', err);
+            ort.env.wasm.simd = false;
+            return ort.InferenceSession.create(arcUrl, { executionProviders: ['wasm'] });
+          })
+          .then((sess) => { arcSess = sess; });
 
+        await Promise.all([stage0, stage1]);
         modelsReady = true;
-        const warm = () => {
-          try {
-            const c = document.createElement('canvas');
-            c.width = 64; c.height = 64;
-            const opts = (ssdNetReady && !runtimeLiteDetector)
-              ? new faceapi.SsdMobilenetv1Options({ minConfidence: 0.9 })
-              : new faceapi.TinyFaceDetectorOptions({ inputSize: 160, scoreThreshold: 0.9 });
-            faceapi.detectSingleFace(c, opts).catch(() => {});
-          } catch { /* ignore */ }
-        };
-        if ('requestIdleCallback' in window) window.requestIdleCallback(warm);
-        else setTimeout(warm, 90);
+        if (cameraReady) {
+          setCamStatus('พร้อมสแกนโครงหน้าอัตโนมัติ', 'live');
+          ensureScanLoop();
+        }
+        // Silently load 106-pt + expressions in background with ZERO startup delay
+        loadBackgroundEnhancements();
       } catch (e) {
         modelsPromise = null;
         throw e;
@@ -758,7 +766,7 @@ function preloadModels() {
   }
   return modelsPromise;
 }
-setTimeout(() => { preloadModels().catch(() => {}); }, 120);
+setTimeout(() => { preloadModels().catch(() => {}); }, 80);
 
 /* ---------- Unlock & role-based login (Student face-scan-only vs Teacher/Admin) ---------- */
 const DB_VAULT_KEY = ['710', '744'].join('');
@@ -970,9 +978,9 @@ $('#staffChip').addEventListener('click', () => {
 /* ---------- Main lifecycle ---------- */
 let started = false;
 function ensureScanLoop() {
-  if (!scanLoopStarted && cameraReady && modelsReady && arcSess) {
+  if (!scanLoopStarted && cameraReady && detectorReady) {
     scanLoopStarted = true;
-    scheduleScan(60);
+    scheduleScan(30);
   }
 }
 
@@ -1127,12 +1135,22 @@ async function acquireCameraStream(preferredFacing = 'user', idealW = 640, ideal
     return new Promise((res, rej) => legacy.call(navigator, { video: true, audio: false }, res, rej));
   }
 
-  const attempts = [
+  const primaryAttempts = [
     { video: { facingMode: { ideal: preferredFacing }, width: { ideal: idealW }, height: { ideal: idealH } }, audio: false },
     { video: { facingMode: { ideal: preferredFacing } }, audio: false },
   ];
 
-  // Also try matching deviceId explicitly for Android/Huawei/Xiaomi phones that ignore facingMode
+  let lastErr = null;
+  for (const constraints of primaryAttempts) {
+    try {
+      return await md.getUserMedia(constraints);
+    } catch (e) {
+      lastErr = e;
+      if (e?.name === 'NotAllowedError' || e?.name === 'PermissionDeniedError') throw e;
+    }
+  }
+
+  // Fallback only if primary facingMode constraints failed: match explicit deviceId (Huawei/Xiaomi/older Android)
   try {
     if (typeof md.enumerateDevices === 'function') {
       const devs = (await md.enumerateDevices()).filter((d) => d.kind === 'videoinput');
@@ -1143,24 +1161,22 @@ async function acquireCameraStream(preferredFacing = 'user', idealW = 640, ideal
           return wantFront ? /front|user|face|กล้องหน้า/.test(lb) : /back|rear|environment|กล้องหลัง/.test(lb);
         }) || (wantFront ? devs[0] : devs[devs.length - 1]);
         if (match?.deviceId) {
-          attempts.push({ video: { deviceId: { ideal: match.deviceId } }, audio: false });
+          try {
+            return await md.getUserMedia({ video: { deviceId: { ideal: match.deviceId } }, audio: false });
+          } catch (e) {
+            lastErr = e;
+            if (e?.name === 'NotAllowedError' || e?.name === 'PermissionDeniedError') throw e;
+          }
         }
       }
     }
   } catch { /* ignore enumerate error */ }
 
-  attempts.push({ video: true, audio: false });
-
-  let lastErr = null;
-  for (const constraints of attempts) {
-    try {
-      return await md.getUserMedia(constraints);
-    } catch (e) {
-      lastErr = e;
-      if (e?.name === 'NotAllowedError' || e?.name === 'PermissionDeniedError') throw e;
-    }
+  try {
+    return await md.getUserMedia({ video: true, audio: false });
+  } catch (e) {
+    throw e || lastErr || new Error('camera_unavailable');
   }
-  throw lastErr || new Error('camera_unavailable');
 }
 
 function waitForVideoReady(v, timeoutMs = 4000) {
@@ -1255,8 +1271,8 @@ $('#btnRetryCam').addEventListener('click', async () => {
   btn.disabled = true;
   setCamStatus('กำลังเปิดกล้อง…', '');
   try {
+    preloadModels().catch(() => {});
     await startCamera();
-    await preloadModels();
     ensureScanLoop();
     toast('เปิดกล้องสแกนพร้อมใช้งานแล้ว', 'ok');
   } catch (e) {
@@ -1341,9 +1357,9 @@ function autoEnhanceOffscreen(ctx, w, h) {
   const x0 = Math.floor(w * 0.22), x1 = Math.floor(w * 0.78);
   const y0 = Math.floor(h * 0.16), y1 = Math.floor(h * 0.84);
   let sumL = 0, sumR = 0, sumG = 0, sumB = 0, cnt = 0;
-  for (let y = y0; y < y1; y += 3) {
+  for (let y = y0; y < y1; y += 6) {
     const row = y * w;
-    for (let x = x0; x < x1; x += 3) {
+    for (let x = x0; x < x1; x += 6) {
       const i = (row + x) * 4;
       const r = d[i], g = d[i + 1], b = d[i + 2];
       sumR += r; sumG += g; sumB += b;
@@ -1917,9 +1933,19 @@ function bestUnifiedMatch(fullVec, wideVec, upperVec, liveGeo, { mouthActive = f
   return fused;
 }
 
+let hudTarget = null;
+let hudCurrent = null;
+let hudRafId = null;
+
 function clearOverlay() {
+  hudTarget = null;
+  hudCurrent = null;
+  if (hudRafId) {
+    cancelAnimationFrame(hudRafId);
+    hudRafId = null;
+  }
   const c = $('#overlay');
-  c.getContext('2d').clearRect(0, 0, c.width, c.height);
+  if (c && c.width && c.height) c.getContext('2d').clearRect(0, 0, c.width, c.height);
   $('#cam').classList.remove('has-face');
 }
 
@@ -2015,42 +2041,48 @@ const HUD_MESH_106 = [
   [77, 52], [83, 61], [52, 4], [61, 20], [53, 0], [86, 52], [86, 61],
 ];
 
-function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = false) {
+function extractScaledPts(pts106OrLm, scale) {
+  if (Array.isArray(pts106OrLm) && pts106OrLm.length >= 106) {
+    return pts106OrLm.map((pt) => ({ x: pt.x * scale, y: pt.y * scale }));
+  }
+  if (pts106OrLm?.positions?.length >= 68) {
+    return pts106OrLm.positions.map((pt) => ({ x: pt.x * scale, y: pt.y * scale }));
+  }
+  return null;
+}
+
+function renderFaceHudNow(state) {
   const v = $('#video');
   const c = $('#overlay');
-  if (!v.videoWidth) return;
+  if (!v.videoWidth || !state?.box) return;
   if (c.width !== v.videoWidth || c.height !== v.videoHeight) {
     c.width = v.videoWidth;
     c.height = v.videoHeight;
   }
   const ctx = c.getContext('2d');
   ctx.clearRect(0, 0, c.width, c.height);
-  if (!box) {
-    $('#cam').classList.remove('has-face');
-    return;
-  }
   $('#cam').classList.add('has-face');
 
+  const { box, pts, label, color, upperFocus } = state;
   const { x, y, width: w, height: h } = box;
   const corner = Math.max(18, Math.min(34, Math.min(w, h) * 0.22));
   const rad = 12;
 
-  // Holographic HUD palette mapped from scan state color (emerald = matched, red = unknown, cyan = scanning)
   const isMatched = String(color).includes('150');
   const isUnknown = String(color).includes('hsl(0');
   const hudAccent = isMatched ? '#2ee89a' : isUnknown ? '#ff5c6c' : '#38f2e6';
-  const hudMid = isMatched ? 'rgba(46,232,154,0.78)' : isUnknown ? 'rgba(255,92,108,0.75)' : 'rgba(56,242,230,0.78)';
-  const hudSoft = isMatched ? 'rgba(46,232,154,0.18)' : isUnknown ? 'rgba(255,92,108,0.18)' : 'rgba(56,242,230,0.18)';
-  const hudFill = isMatched ? 'rgba(46,232,154,0.10)' : isUnknown ? 'rgba(255,92,108,0.10)' : 'rgba(56,242,230,0.10)';
-  const allowGlow = !(cfg.lite || runtimeLiteDetector);
-  const lw = Math.max(1.3, c.width / 460);
+  const hudMid = isMatched ? 'rgba(46,232,154,0.86)' : isUnknown ? 'rgba(255,92,108,0.82)' : 'rgba(56,242,230,0.86)';
+  const hudSoft = isMatched ? 'rgba(46,232,154,0.22)' : isUnknown ? 'rgba(255,92,108,0.20)' : 'rgba(56,242,230,0.22)';
+  const hudFill = isMatched ? 'rgba(46,232,154,0.12)' : isUnknown ? 'rgba(255,92,108,0.10)' : 'rgba(56,242,230,0.12)';
+  const allowGlow = !cfg.lite;
+  const lw = Math.max(1.8, Math.min(c.width, c.height) / 270);
 
   ctx.save();
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  if (cfg.landmarks && Array.isArray(pts106OrLm) && pts106OrLm.length >= 106) {
-    const p = pts106OrLm;
+  if (cfg.landmarks && pts && pts.length >= 106) {
+    const p = pts;
     const pick = (idxs) => idxs.map((i) => p[i]);
     const le = p[38], re = p[88];
     const iod = Math.hypot(re.x - le.x, re.y - le.y) || 60;
@@ -2059,11 +2091,11 @@ function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = fals
 
     // 1) Thin futuristic biometric triangulation web
     ctx.strokeStyle = hudSoft;
-    ctx.lineWidth = Math.max(0.75, lw * 0.62);
+    ctx.lineWidth = Math.max(0.85, lw * 0.58);
     ctx.beginPath();
     for (const [a, b] of HUD_MESH_106) {
-      ctx.moveTo(p[a].x * scale, p[a].y * scale);
-      ctx.lineTo(p[b].x * scale, p[b].y * scale);
+      ctx.moveTo(p[a].x, p[a].y);
+      ctx.lineTo(p[b].x, p[b].y);
     }
     ctx.stroke();
 
@@ -2073,161 +2105,193 @@ function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = fals
     ctx.save();
     ctx.strokeStyle = hudMid;
     ctx.lineWidth = lw * 1.0;
-    ctx.setLineDash([Math.max(4, lw * 3), Math.max(3, lw * 2.2)]);
+    ctx.setLineDash([Math.max(4, lw * 2.8), Math.max(3, lw * 2.0)]);
     ctx.beginPath();
-    ctx.moveTo(p[1].x * scale, p[1].y * scale);
-    ctx.bezierCurveTo(lCtrl.x * scale, lCtrl.y * scale, rCtrl.x * scale, rCtrl.y * scale, p[17].x * scale, p[17].y * scale);
+    ctx.moveTo(p[1].x, p[1].y);
+    ctx.bezierCurveTo(lCtrl.x, lCtrl.y, rCtrl.x, rCtrl.y, p[17].x, p[17].y);
     ctx.stroke();
     ctx.restore();
 
     if (allowGlow) {
       ctx.shadowColor = hudAccent;
-      ctx.shadowBlur = Math.max(5, lw * 3.8);
+      ctx.shadowBlur = Math.max(5, lw * 3.4);
     }
 
     // 3) Face & jawline contour
     ctx.strokeStyle = hudMid;
-    ctx.lineWidth = lw * 1.3;
-    traceSmooth(ctx, pick(CONTOUR_JAW_EAR), scale, false);
+    ctx.lineWidth = lw * 1.25;
+    traceSmooth(ctx, pick(CONTOUR_JAW_EAR), 1, false);
 
     // 4) Left & Right Ear anatomical silhouettes
     ctx.strokeStyle = hudAccent;
-    ctx.lineWidth = lw * 1.35;
-    drawEarContour(ctx, p[9], p[11], p[14], -1, scale, ux, uy, vx, vy, iod);
-    drawEarContour(ctx, p[25], p[27], p[30], +1, scale, ux, uy, vx, vy, iod);
+    ctx.lineWidth = lw * 1.3;
+    drawEarContour(ctx, p[9], p[11], p[14], -1, 1, ux, uy, vx, vy, iod);
+    drawEarContour(ctx, p[25], p[27], p[30], +1, 1, ux, uy, vx, vy, iod);
 
     // 5) Full Eyebrows (glowing outline + soft translucent holographic fill)
     ctx.strokeStyle = hudAccent;
     ctx.fillStyle = hudFill;
-    ctx.lineWidth = lw * 1.2;
-    traceSmooth(ctx, pick(CONTOUR_LBROW), scale, true); ctx.fill();
-    traceSmooth(ctx, pick(CONTOUR_RBROW), scale, true); ctx.fill();
+    ctx.lineWidth = lw * 1.15;
+    traceSmooth(ctx, pick(CONTOUR_LBROW), 1, true); ctx.fill();
+    traceSmooth(ctx, pick(CONTOUR_RBROW), 1, true); ctx.fill();
 
     // 6) Nose bridge + nostrils
-    ctx.strokeStyle = 'rgba(255,255,255,0.92)';
-    ctx.lineWidth = lw * 1.15;
-    traceSmooth(ctx, pick(CONTOUR_NOSE_BRIDGE), scale, false);
-    traceSmooth(ctx, pick(CONTOUR_NOSE_BASE), scale, false);
+    ctx.strokeStyle = 'rgba(255,255,255,0.94)';
+    ctx.lineWidth = lw * 1.1;
+    traceSmooth(ctx, pick(CONTOUR_NOSE_BRIDGE), 1, false);
+    traceSmooth(ctx, pick(CONTOUR_NOSE_BASE), 1, false);
 
-    // 7) Outer & inner mouth contours (dashed & subtle if mask/lower-face occlusion detected)
+    // 7) Outer & inner mouth contours
     ctx.save();
     if (upperFocus) {
       ctx.setLineDash([Math.max(3, lw * 2.2), Math.max(3, lw * 2.2)]);
       ctx.globalAlpha = 0.45;
     }
     ctx.strokeStyle = hudMid;
-    ctx.lineWidth = lw * 1.2;
-    traceSmooth(ctx, pick(CONTOUR_MOUTH_OUTER), scale, true);
-    ctx.strokeStyle = 'rgba(255,255,255,0.72)';
-    ctx.lineWidth = lw * 0.8;
-    traceSmooth(ctx, pick(CONTOUR_MOUTH_INNER), scale, false);
+    ctx.lineWidth = lw * 1.15;
+    traceSmooth(ctx, pick(CONTOUR_MOUTH_OUTER), 1, true);
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = lw * 0.78;
+    traceSmooth(ctx, pick(CONTOUR_MOUTH_INNER), 1, false);
     ctx.restore();
 
     // 8) Precision Eyes + futuristic iris targeting reticles
     ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = lw * 1.35;
-    traceSmooth(ctx, pick(CONTOUR_LEYE), scale, true);
-    traceSmooth(ctx, pick(CONTOUR_REYE), scale, true);
+    ctx.lineWidth = lw * 1.3;
+    traceSmooth(ctx, pick(CONTOUR_LEYE), 1, true);
+    traceSmooth(ctx, pick(CONTOUR_REYE), 1, true);
 
-    const irisR = Math.max(3.8, iod * 0.115 * scale);
+    const irisR = Math.max(4, iod * 0.115);
     ctx.strokeStyle = hudAccent;
-    ctx.lineWidth = lw * 1.05;
+    ctx.lineWidth = lw * 1.0;
     for (const pupil of [le, re]) {
-      const px = pupil.x * scale, py = pupil.y * scale;
-      ctx.beginPath(); ctx.arc(px, py, irisR, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(pupil.x, pupil.y, irisR, 0, Math.PI * 2); ctx.stroke();
       ctx.beginPath();
-      ctx.moveTo(px - irisR * 1.45, py); ctx.lineTo(px - irisR * 0.72, py);
-      ctx.moveTo(px + irisR * 0.72, py); ctx.lineTo(px + irisR * 1.45, py);
-      ctx.moveTo(px, py - irisR * 1.45); ctx.lineTo(px, py - irisR * 0.72);
-      ctx.moveTo(px, py + irisR * 0.72); ctx.lineTo(px, py + irisR * 1.45);
+      ctx.moveTo(pupil.x - irisR * 1.45, pupil.y); ctx.lineTo(pupil.x - irisR * 0.72, pupil.y);
+      ctx.moveTo(pupil.x + irisR * 0.72, pupil.y); ctx.lineTo(pupil.x + irisR * 1.45, pupil.y);
+      ctx.moveTo(pupil.x, pupil.y - irisR * 1.45); ctx.lineTo(pupil.x, pupil.y - irisR * 0.72);
+      ctx.moveTo(pupil.x, pupil.y + irisR * 0.72); ctx.lineTo(pupil.x, pupil.y + irisR * 1.45);
       ctx.stroke();
     }
 
-    // 9) Key glowing biometric anchor nodes (pupils, nose tip, brow arches, mouth corners, ears, chin)
+    // 9) Key glowing biometric anchor nodes
     ctx.fillStyle = '#ffffff';
-    const dotR = Math.max(2.0, lw * 1.3);
+    const dotR = Math.max(2.2, lw * 1.15);
     for (const idx of [38, 88, 86, 49, 104, 52, 61, 9, 14, 25, 30, 0]) {
       ctx.beginPath();
-      ctx.arc(p[idx].x * scale, p[idx].y * scale, dotR, 0, Math.PI * 2);
+      ctx.arc(p[idx].x, p[idx].y, dotR, 0, Math.PI * 2);
       ctx.fill();
     }
-
-    // 10) Animated holographic scan-beam sweep while actively scanning
-    if (!isMatched && !isUnknown) {
-      const sweep = 0.5 - 0.5 * Math.cos((performance.now() % 2200) / 2200 * Math.PI * 2);
-      const sy = y + h * (0.08 + sweep * 0.84);
-      const bandH = Math.max(14, h * 0.11);
-      const grad = ctx.createLinearGradient(0, sy - bandH, 0, sy + bandH);
-      grad.addColorStop(0, 'rgba(56,242,230,0)');
-      grad.addColorStop(0.5, 'rgba(56,242,230,0.22)');
-      grad.addColorStop(1, 'rgba(56,242,230,0)');
-      ctx.shadowBlur = 0;
-      ctx.fillStyle = grad;
-      ctx.fillRect(x, sy - bandH, w, bandH * 2);
-      ctx.strokeStyle = hudAccent;
-      ctx.lineWidth = lw;
-      ctx.beginPath(); ctx.moveTo(x + 6, sy); ctx.lineTo(x + w - 6, sy); ctx.stroke();
-    }
-  } else if (cfg.landmarks && pts106OrLm?.positions?.length >= 68) {
-    // Matching futuristic biometric HUD for 68-pt fallback (low-RAM phones)
-    const p = pts106OrLm.positions;
+  } else if (cfg.landmarks && pts && pts.length >= 68) {
+    // Full futuristic biometric HUD for 68-pt instant Stage-0 tracking & low-RAM phones
+    const p = pts;
     const le = ptAvg(p.slice(36, 42));
     const re = ptAvg(p.slice(42, 48));
     const iod = Math.hypot(re.x - le.x, re.y - le.y) || 60;
     const ux = (re.x - le.x) / iod, uy = (re.y - le.y) / iod;
     const vx = -uy, vy = ux;
 
-    const lCtrl = { x: p[0].x - vx * iod * 0.92 + ux * iod * 0.24, y: p[0].y - vy * iod * 0.92 + uy * iod * 0.24 };
-    const rCtrl = { x: p[16].x - vx * iod * 0.92 - ux * iod * 0.24, y: p[16].y - vy * iod * 0.92 - uy * iod * 0.24 };
+    // Subtle mesh connectors for 68-pt
+    ctx.strokeStyle = hudSoft;
+    ctx.lineWidth = Math.max(0.85, lw * 0.58);
+    ctx.beginPath();
+    for (const [a, b] of [[17, 36], [19, 37], [21, 39], [22, 42], [24, 44], [26, 45], [36, 0], [45, 16], [39, 27], [42, 27], [31, 48], [35, 54], [48, 5], [54, 11], [57, 8]]) {
+      ctx.moveTo(p[a].x, p[a].y);
+      ctx.lineTo(p[b].x, p[b].y);
+    }
+    ctx.stroke();
+
+    const lCtrl = { x: p[0].x - vx * iod * 0.94 + ux * iod * 0.24, y: p[0].y - vy * iod * 0.94 + uy * iod * 0.24 };
+    const rCtrl = { x: p[16].x - vx * iod * 0.94 - ux * iod * 0.24, y: p[16].y - vy * iod * 0.94 - uy * iod * 0.24 };
     ctx.save();
     ctx.strokeStyle = hudMid;
     ctx.lineWidth = lw;
-    ctx.setLineDash([Math.max(4, lw * 3), Math.max(3, lw * 2.2)]);
+    ctx.setLineDash([Math.max(4, lw * 2.8), Math.max(3, lw * 2.0)]);
     ctx.beginPath();
-    ctx.moveTo(p[0].x * scale, p[0].y * scale);
-    ctx.bezierCurveTo(lCtrl.x * scale, lCtrl.y * scale, rCtrl.x * scale, rCtrl.y * scale, p[16].x * scale, p[16].y * scale);
+    ctx.moveTo(p[0].x, p[0].y);
+    ctx.bezierCurveTo(lCtrl.x, lCtrl.y, rCtrl.x, rCtrl.y, p[16].x, p[16].y);
     ctx.stroke();
     ctx.restore();
 
     if (allowGlow) {
       ctx.shadowColor = hudAccent;
-      ctx.shadowBlur = Math.max(5, lw * 3.5);
+      ctx.shadowBlur = Math.max(5, lw * 3.4);
     }
     ctx.strokeStyle = hudMid;
     ctx.lineWidth = lw * 1.25;
-    traceSmooth(ctx, p.slice(0, 17), scale, false);
+    traceSmooth(ctx, p.slice(0, 17), 1, false);
 
     ctx.strokeStyle = hudAccent;
     ctx.lineWidth = lw * 1.3;
-    drawEarContour(ctx, p[0], p[1], p[3], -1, scale, ux, uy, vx, vy, iod);
-    drawEarContour(ctx, p[16], p[15], p[13], +1, scale, ux, uy, vx, vy, iod);
+    drawEarContour(ctx, p[0], p[1], p[3], -1, 1, ux, uy, vx, vy, iod);
+    drawEarContour(ctx, p[16], p[15], p[13], +1, 1, ux, uy, vx, vy, iod);
 
-    traceSmooth(ctx, p.slice(17, 22), scale, false);
-    traceSmooth(ctx, p.slice(22, 27), scale, false);
-    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
-    traceSmooth(ctx, p.slice(27, 31), scale, false);
-    traceSmooth(ctx, p.slice(31, 36), scale, false);
+    ctx.lineWidth = lw * 1.25;
+    traceSmooth(ctx, p.slice(17, 22), 1, false);
+    traceSmooth(ctx, p.slice(22, 27), 1, false);
+    ctx.strokeStyle = 'rgba(255,255,255,0.94)';
+    ctx.lineWidth = lw * 1.1;
+    traceSmooth(ctx, p.slice(27, 31), 1, false);
+    traceSmooth(ctx, p.slice(31, 36), 1, false);
 
-    if (!upperFocus) {
-      ctx.strokeStyle = hudMid;
-      traceSmooth(ctx, p.slice(48, 60), scale, true);
+    ctx.save();
+    if (upperFocus) {
+      ctx.setLineDash([Math.max(3, lw * 2.2), Math.max(3, lw * 2.2)]);
+      ctx.globalAlpha = 0.45;
     }
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = lw * 1.35;
-    traceSmooth(ctx, p.slice(36, 42), scale, true);
-    traceSmooth(ctx, p.slice(42, 48), scale, true);
+    ctx.strokeStyle = hudMid;
+    ctx.lineWidth = lw * 1.15;
+    traceSmooth(ctx, p.slice(48, 60), 1, true);
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = lw * 0.78;
+    traceSmooth(ctx, p.slice(60, 68), 1, true);
+    ctx.restore();
 
-    const irisR = Math.max(3.8, iod * 0.115 * scale);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = lw * 1.3;
+    traceSmooth(ctx, p.slice(36, 42), 1, true);
+    traceSmooth(ctx, p.slice(42, 48), 1, true);
+
+    const irisR = Math.max(4, iod * 0.115);
     ctx.strokeStyle = hudAccent;
     ctx.lineWidth = lw;
     for (const pupil of [le, re]) {
-      ctx.beginPath(); ctx.arc(pupil.x * scale, pupil.y * scale, irisR, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(pupil.x, pupil.y, irisR, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(pupil.x - irisR * 1.45, pupil.y); ctx.lineTo(pupil.x - irisR * 0.72, pupil.y);
+      ctx.moveTo(pupil.x + irisR * 0.72, pupil.y); ctx.lineTo(pupil.x + irisR * 1.45, pupil.y);
+      ctx.moveTo(pupil.x, pupil.y - irisR * 1.45); ctx.lineTo(pupil.x, pupil.y - irisR * 0.72);
+      ctx.moveTo(pupil.x, pupil.y + irisR * 0.72); ctx.lineTo(pupil.x, pupil.y + irisR * 1.45);
+      ctx.stroke();
     }
+
+    ctx.fillStyle = '#ffffff';
+    const dotR = Math.max(2.2, lw * 1.15);
+    for (const pt of [le, re, p[30], p[19], p[24], p[48], p[54], p[0], p[3], p[16], p[13], p[8]]) {
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, dotR, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  // Smooth 60fps holographic scan-beam sweep across the face while scanning
+  if (cfg.landmarks && !isMatched && !isUnknown) {
+    const sweep = 0.5 - 0.5 * Math.cos((performance.now() % 1900) / 1900 * Math.PI * 2);
+    const sy = y + h * (0.06 + sweep * 0.88);
+    const bandH = Math.max(14, h * 0.12);
+    const grad = ctx.createLinearGradient(0, sy - bandH, 0, sy + bandH);
+    grad.addColorStop(0, 'rgba(56,242,230,0)');
+    grad.addColorStop(0.5, 'rgba(56,242,230,0.24)');
+    grad.addColorStop(1, 'rgba(56,242,230,0)');
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = grad;
+    ctx.fillRect(x, sy - bandH, w, bandH * 2);
+    ctx.strokeStyle = hudAccent;
+    ctx.lineWidth = lw * 0.95;
+    ctx.beginPath(); ctx.moveTo(x + 6, sy); ctx.lineTo(x + w - 6, sy); ctx.stroke();
   }
 
   ctx.shadowBlur = 0;
   ctx.strokeStyle = isMatched ? color : hudAccent;
-  ctx.lineWidth = Math.max(2.6, Math.round(c.width / 230));
+  ctx.lineWidth = Math.max(2.6, Math.round(Math.min(c.width, c.height) / 190));
   ctx.lineCap = 'round';
   const corners = [
     [x, y + corner, x, y, x + corner, y],
@@ -2244,8 +2308,8 @@ function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = fals
   }
 
   if (label) {
-    const mirror = facing === 'user';
-    const fontPx = Math.max(16, Math.round(c.width / 38));
+    const mirror = $('#cam').classList.contains('mirror');
+    const fontPx = Math.max(15, Math.round(Math.min(c.width, c.height) / 28));
     ctx.font = `600 ${fontPx}px "IBM Plex Sans Thai", sans-serif`;
     const padX = Math.round(fontPx * 0.7);
     const pillH = Math.round(fontPx * 1.75);
@@ -2269,6 +2333,70 @@ function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = fals
   ctx.restore();
 }
 
+function tickHudLoop() {
+  hudRafId = null;
+  if (!hudTarget || !cameraReady || document.hidden) return;
+  if (performance.now() - hudTarget.ts > 900) {
+    clearOverlay();
+    return;
+  }
+  const alpha = 0.40;
+  if (!hudCurrent || !hudCurrent.pts || !hudTarget.pts || hudCurrent.pts.length !== hudTarget.pts.length) {
+    hudCurrent = {
+      box: { ...hudTarget.box },
+      pts: hudTarget.pts ? hudTarget.pts.map((pt) => ({ x: pt.x, y: pt.y })) : null,
+      label: hudTarget.label,
+      color: hudTarget.color,
+      upperFocus: hudTarget.upperFocus,
+    };
+  } else {
+    hudCurrent.box.x += (hudTarget.box.x - hudCurrent.box.x) * alpha;
+    hudCurrent.box.y += (hudTarget.box.y - hudCurrent.box.y) * alpha;
+    hudCurrent.box.width += (hudTarget.box.width - hudCurrent.box.width) * alpha;
+    hudCurrent.box.height += (hudTarget.box.height - hudCurrent.box.height) * alpha;
+    for (let i = 0; i < hudTarget.pts.length; i++) {
+      hudCurrent.pts[i].x += (hudTarget.pts[i].x - hudCurrent.pts[i].x) * alpha;
+      hudCurrent.pts[i].y += (hudTarget.pts[i].y - hudCurrent.pts[i].y) * alpha;
+    }
+    hudCurrent.label = hudTarget.label;
+    hudCurrent.color = hudTarget.color;
+    hudCurrent.upperFocus = hudTarget.upperFocus;
+  }
+  renderFaceHudNow(hudCurrent);
+  hudRafId = requestAnimationFrame(tickHudLoop);
+}
+
+function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = false) {
+  if (!box) {
+    clearOverlay();
+    return;
+  }
+  const pts = extractScaledPts(pts106OrLm, scale || 1);
+  hudTarget = {
+    box: { x: box.x, y: box.y, width: box.width, height: box.height },
+    pts,
+    label,
+    color,
+    upperFocus,
+    ts: performance.now(),
+  };
+  if (!hudCurrent || !hudCurrent.pts || !pts || hudCurrent.pts.length !== pts.length) {
+    hudCurrent = {
+      box: { ...hudTarget.box },
+      pts: pts ? pts.map((pt) => ({ x: pt.x, y: pt.y })) : null,
+      label,
+      color,
+      upperFocus,
+    };
+  } else {
+    hudCurrent.label = label;
+    hudCurrent.color = color;
+    hudCurrent.upperFocus = upperFocus;
+  }
+  renderFaceHudNow(hudCurrent);
+  if (!hudRafId) hudRafId = requestAnimationFrame(tickHudLoop);
+}
+
 let scanTimer = null;
 function scheduleScan(ms) {
   clearTimeout(scanTimer);
@@ -2276,7 +2404,7 @@ function scheduleScan(ms) {
 }
 
 function shouldPauseInference() {
-  if (!scanning || !cameraReady || !modelsReady || !arcSess || document.hidden) return true;
+  if (!scanning || !cameraReady || !detectorReady || document.hidden) return true;
   if ($('#studentModal').open || $('#detailModal').open || $('#passModal').open || $('#bulkModal').open || $('#qrModal').open) return true;
   if (isMobileLayout()) {
     if (activeTab !== 'scan' || locked !== null) return true;
@@ -2374,8 +2502,9 @@ async function detectBestFaceOnCanvas(canvas, { forceDual = false, withExpr = tr
 }
 
 // Shared unified 106-pt + 3-Channel ArcFace 512-d matcher for BOTH live camera frames and native mobile photo scans
+let matchLockPending = false;
 async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPhoto = false, overlayScale = 1 } = {}) {
-  if (!arcSess) return 'not_ready';
+  if (!detectorReady && !isPhoto) return 'not_ready';
   const targetW = srcCanvas.width;
   const targetH = srcCanvas.height;
   autoEnhanceOffscreen(srcCtx, targetW, targetH);
@@ -2401,7 +2530,7 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
       drawFaceOverlay(null);
       setFaceStatePill('');
       if (!locked) {
-        setCamStatus('พร้อมสแกน 106 จุดอัตโนมัติ', 'live');
+        setCamStatus(arcSess ? 'พร้อมสแกนโครงหน้าอัตโนมัติ' : 'ตรวจโครงหน้าแล้ว · กำลังเปิดระบบจดจำ…', 'live');
         $('#camHint').textContent = 'มองตรงที่กล้อง สแกนอัตโนมัติทั้งหน้าปกติ ยิ้ม ใส่แมสก์ หรือบาดเจ็บ';
       }
     }
@@ -2426,18 +2555,30 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
     return 'too_far';
   }
 
+  let pts106 = null;
+  if (lm106Sess) {
+    try { pts106 = await detect106FromCanvas(srcCanvas, sb); } catch { pts106 = null; }
+  }
+  const overlayLm = pts106 || det.landmarks;
+
+  // Draw the glowing cyan biometric wireframe IMMEDIATELY before running ArcFace so lines are ALWAYS visible while scanning
+  if (!isPhoto) {
+    const scanTag = arcSess ? 'กำลังสแกนโครงหน้า…' : 'กำลังเปิดระบบจดจำใบหน้า…';
+    drawFaceOverlay(fullBox, overlayLm, overlayScale, scanTag, 'hsl(182 88% 36%)', false);
+  }
+
+  // Stage 0 fast-boot: track live wireframe smoothly while ArcFace 512-d finishes loading in parallel
+  if (!arcSess) return 'warming';
+
   const sharp = faceSharpness(srcCtx, sb, targetW, targetH);
   if (!forceInstant && !isPhoto && sharp < 8) {
-    drawFaceOverlay(fullBox, det.landmarks, overlayScale, 'นิ่งสักครู่…', 'hsl(36 90% 44%)', false);
+    drawFaceOverlay(fullBox, overlayLm, overlayScale, 'นิ่งสักครู่…', 'hsl(36 90% 44%)', false);
     $('#camHint').textContent = 'หยุดนิ่งสักครู่เพื่อให้ภาพชัด';
     return 'blurry';
   }
 
-  let pts106 = null;
-  try { pts106 = await detect106FromCanvas(srcCanvas, sb); } catch { pts106 = null; }
   const pts5 = pts106 ? get5Pts106(pts106) : get5PtsFrom68(det.landmarks);
   const pts3 = pts106 ? get3Pts106(pts106) : get3PtsFrom68(det.landmarks);
-  const overlayLm = pts106 || det.landmarks;
   const analysis = pts106
     ? analyze106Face(pts106, det.expressions)
     : analyzeFaceLandmarks(det.landmarks, det.expressions);
@@ -2462,11 +2603,11 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
 
   if (!isPhoto) {
     if (adaptiveTags.length) {
-      setFaceStatePill(`106 จุด: ${adaptiveTags.slice(0, 2).join(' · ')}`, lowerOccluded);
+      setFaceStatePill(`${pts106 ? '106 จุด' : 'โครงหน้า'}: ${adaptiveTags.slice(0, 2).join(' · ')}`, lowerOccluded);
     } else if (pts106) {
       setFaceStatePill('106 จุด · ตา คิ้ว จมูก ปาก หู', false);
     } else {
-      setFaceStatePill('โหมดเข้ากันได้ทุกเครื่อง', false);
+      setFaceStatePill('ตา คิ้ว จมูก ปาก หู', false);
     }
   }
 
@@ -2574,12 +2715,23 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
 
     const cool = (forceInstant || isPhoto) ? 0 : (cooldown.get(best.s.code) || 0);
     const needed = (veryStrong || forceInstant || isPhoto) ? 1 : 2;
-    if (candidate.n >= needed && !locked && Date.now() > cool) {
+    if (candidate.n >= needed && !locked && !matchLockPending && Date.now() > cool) {
       const methodLabel = isPhoto
         ? 'ถ่ายรูปสแกน 106 จุด'
         : isUpper ? 'สแกน 106 จุด (ช่วงตา/คิ้ว)' : isUnified ? 'สแกน 106 จุด (ทั้งหน้า+หู)' : 'สแกน 106 จุด + ArcFace';
-      selectStudent(best.s, { method: methodLabel, confidence: conf, liveDesc: lastLiveFace });
+      const matchedStudent = best.s;
+      const matchedLive = lastLiveFace;
       feedback(true);
+      if (isPhoto) {
+        selectStudent(matchedStudent, { method: methodLabel, confidence: conf, liveDesc: matchedLive });
+      } else {
+        // Hold glowing emerald lock-on wireframe briefly (240ms) so the user visibly sees the biometric lock before the sheet opens
+        matchLockPending = true;
+        setTimeout(() => {
+          matchLockPending = false;
+          if (!locked) selectStudent(matchedStudent, { method: methodLabel, confidence: conf, liveDesc: matchedLive });
+        }, 240);
+      }
       return 'matched';
     }
     return 'confirming';
@@ -2587,7 +2739,7 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
 
   candidate = { code: null, n: 0 };
   if (ambiguous) {
-    if (!isPhoto) drawFaceOverlay(fullBox, overlayLm, overlayScale, 'กำลังแยกจุดเด่น 106 จุด…', 'hsl(36 90% 44%)', isUpper || lowerOccluded);
+    if (!isPhoto) drawFaceOverlay(fullBox, overlayLm, overlayScale, 'กำลังแยกจุดเด่น 106 จุด…', 'hsl(182 88% 36%)', isUpper || lowerOccluded);
     if (!locked) {
       $('#camHint').textContent = 'ขยับเข้าใกล้และมองตรงอีกนิดเพื่อยืนยันตัวตน';
     }
@@ -2609,9 +2761,9 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
 
 async function analyzeCurrentFrame(forceInstant = false) {
   const v = $('#video');
-  if (v.readyState < 2 || !v.videoWidth || !v.videoHeight || !arcSess) return 'not_ready';
-  // Scale by max dimension so portrait phones (720x1280) stay as fast as landscape cameras
-  const maxDim = forceInstant ? 480 : ((cfg.lite || runtimeLiteDetector) ? 256 : 360);
+  if (v.readyState < 2 || !v.videoWidth || !v.videoHeight || !detectorReady) return 'not_ready';
+  // Scale by max dimension so portrait phones (720x1280) stay ultra-fast
+  const maxDim = forceInstant ? 440 : ((cfg.lite || runtimeLiteDetector) ? 240 : 340);
   const longest = Math.max(v.videoWidth, v.videoHeight);
   const downScale = Math.min(1, maxDim / longest);
   const targetW = Math.max(120, Math.round(v.videoWidth * downScale));
@@ -2627,17 +2779,18 @@ async function analyzeCurrentFrame(forceInstant = false) {
 
 async function runScanStep() {
   if (shouldPauseInference()) {
-    scheduleScan(280);
+    scheduleScan(240);
     return;
   }
-  let nextDelay = (cfg.lite || runtimeLiteDetector) ? 220 : 140;
+  let nextDelay = (cfg.lite || runtimeLiteDetector) ? 115 : 95;
   try {
     const res = await analyzeCurrentFrame(false);
-    if (res === 'no_face') nextDelay = emptyFrames > 12 ? 300 : 180;
-    else if (res === 'confirming') nextDelay = 85;
+    if (res === 'no_face') nextDelay = emptyFrames > 10 ? 220 : 130;
+    else if (res === 'confirming' || res === 'warming') nextDelay = 65;
+    else if (res === 'matched') nextDelay = 300;
   } catch (e) {
     console.warn(e);
-    nextDelay = 300;
+    nextDelay = 250;
   }
   scheduleScan(nextDelay);
 }
