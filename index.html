@@ -139,10 +139,10 @@
       </div>
     </section>
 
-    <!-- มุมมอง 2: กำลังนอนพัก (แสดงเตียงและเวลา) -->
-    <section class="view view-rest" data-view="rest" aria-label="กำลังนอนพัก">
+    <!-- มุมมอง 2: อยู่ในห้องพยาบาลขณะนี้ (ทุกคนที่ยังไม่ได้บันทึกออก + ผังเตียง) -->
+    <section class="view view-rest" data-view="rest" aria-label="อยู่ในห้องพยาบาล">
       <div class="section-head">
-        <h2><svg class="ic"><use href="#i-bed"/></svg>กำลังนอนพัก</h2>
+        <h2><svg class="ic"><use href="#i-clock"/></svg>อยู่ในห้องพยาบาล</h2>
         <span id="restCount" class="count">0</span>
       </div>
       <div id="bedOverview" class="bed-strip"></div>
@@ -177,7 +177,7 @@
             <input id="historySearch" type="search" placeholder="กรองชื่อ รหัส ห้อง อาการ หรือยา"></span>
           <div class="filter-pills" id="statusFilters">
             <button type="button" class="active" data-filter="all">ทั้งหมด</button>
-            <button type="button" data-filter="resting">นอนพักอยู่</button>
+            <button type="button" data-filter="resting">อยู่ในห้อง</button>
             <button type="button" data-filter="done">ออกแล้ว</button>
             <button type="button" data-filter="med">รับยา</button>
             <button type="button" data-filter="ref">ส่งต่อ/แจ้ง</button>
@@ -387,14 +387,16 @@
           <!-- ประวัติย่อของนักเรียนคนนี้ -->
           <div id="studentHistoryBar" class="st-hist hidden"></div>
 
-          <!-- กรณีกำลังนอนพักอยู่ -->
+          <!-- กรณีอยู่ในห้องพยาบาลขณะนี้ (รับยา / ทำแผล / วัดไข้ / นอนพัก) -->
           <div id="restingNotice" class="notice hidden">
             <div class="notice-row">
               <svg class="ic"><use href="#i-clock"/></svg>
-              <div>นอนพัก <b id="restBedLabel"></b> ตั้งแต่ <b id="restSince"></b> · <span id="restDur"></span></div>
+              <div>อยู่ในห้องพยาบาล <b id="restTypeLabel"></b><b id="restBedLabel"></b> ตั้งแต่ <b id="restSince"></b> · <span id="restDur"></span></div>
             </div>
+            <div id="restDetailSub" class="notice-sub hidden"></div>
             <div class="exit-opts">
               <select id="exitStatusSelect" class="input sm-input" aria-label="สถานะตอนออก">
+                <option value="รับบริการแล้ว กลับเข้าห้องเรียน">รับบริการแล้ว กลับเข้าห้องเรียน</option>
                 <option value="อาการดีขึ้น กลับเข้าห้องเรียน">อาการดีขึ้น กลับเข้าห้องเรียน</option>
                 <option value="ผู้ปกครองมารับกลับบ้าน">ผู้ปกครองมารับกลับบ้าน</option>
                 <option value="ส่งต่อโรงพยาบาล">ส่งต่อโรงพยาบาล</option>
@@ -403,7 +405,9 @@
               <input id="exitNoteInput" class="input sm-input" placeholder="หมายเหตุตอนออก (ถ้ามี)">
             </div>
             <button class="btn success lg block" id="btnCheckoutCurrent" type="button"><svg class="ic"><use href="#i-logout"/></svg>บันทึกออกจากห้องพยาบาล</button>
-            <div class="or"><span>หรือบันทึกรายการเพิ่มเติม</span></div>
+            <div class="notice-actions">
+              <button class="text-btn" id="btnEditCurrentOpen" type="button"><svg class="ic"><use href="#i-edit"/></svg>แก้ไขรายการ / เพิ่มยาหรือเตียง</button>
+            </div>
           </div>
 
           <form id="recForm" novalidate>
@@ -461,8 +465,8 @@
             </fieldset>
           </form>
         </div>
-        <div class="sheet-foot">
-          <button class="btn primary lg block" type="submit" form="recForm" id="btnSave"><svg class="ic"><use href="#i-save"/></svg>บันทึกข้อมูล</button>
+        <div class="sheet-foot" id="sheetFoot">
+          <button class="btn primary lg block" type="submit" form="recForm" id="btnSave"><svg class="ic"><use href="#i-save"/></svg>บันทึกเข้าห้องพยาบาล</button>
         </div>
       </div>
     </aside>
@@ -472,7 +476,7 @@
   <!-- แถบเมนูล่าง (มือถือ) -->
   <nav class="tabbar" aria-label="เมนูหลัก">
     <button class="tab active" data-tab="scan" type="button"><svg class="ic"><use href="#i-scan"/></svg><span>สแกน</span></button>
-    <button class="tab" data-tab="rest" type="button"><svg class="ic"><use href="#i-bed"/></svg><span>นอนพัก</span><b class="tab-badge hidden" id="tabRestBadge">0</b></button>
+    <button class="tab" data-tab="rest" type="button"><svg class="ic"><use href="#i-clock"/></svg><span>ในห้อง</span><b class="tab-badge hidden" id="tabRestBadge">0</b></button>
     <button class="tab" data-tab="history" type="button"><svg class="ic"><use href="#i-list"/></svg><span>ประวัติ</span><b class="tab-badge muted-badge hidden" id="tabTodayBadge">0</b></button>
     <button class="tab" data-tab="admin" type="button"><svg class="ic"><use href="#i-shield"/></svg><span>แอดมิน</span></button>
   </nav>

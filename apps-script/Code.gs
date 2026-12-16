@@ -170,11 +170,11 @@ function listOpen_() {
   var today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
   var vals = sh.getRange(2, 1, last - 1, LOG_HEADERS.length).getDisplayValues();
   return vals.filter(function (v) {
-    return v[1] === today && String(v[8]).indexOf('นอนพัก') >= 0 && !v[3];
+    return v[1] === today && !v[3];
   }).map(function (v) {
     return {
       id: v[0], date: v[1], timeIn: v[2], code: v[5], name: v[6],
-      room: v[7], type: v[8], symptom: v[9], bed: v[18] || '', advisor: v[20] || ''
+      room: v[7], type: v[8], symptom: v[9], medicine: v[10] || '', bed: v[18] || '', advisor: v[20] || ''
     };
   });
 }

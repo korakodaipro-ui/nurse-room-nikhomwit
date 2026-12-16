@@ -1535,14 +1535,25 @@ function selectStudent(s, info) {
     histBar.classList.add('hidden');
   }
 
-  // Resting notice
+  // Active in-room notice (all visit types require check-out)
   $('#restingNotice').classList.toggle('hidden', !open);
+  $('#recForm').classList.toggle('hidden', Boolean(open));
+  $('#sheetFoot').classList.toggle('hidden', Boolean(open));
   if (open) {
-    $('#restBedLabel').textContent = open.bed ? `(${open.bed})` : '';
+    const typeText = open.type || (open.bed ? 'นอนพัก' : 'เข้าใช้บริการ');
+    $('#restTypeLabel').textContent = `(${typeText})`;
+    $('#restBedLabel').textContent = open.bed ? ` · ${open.bed}` : '';
     $('#restSince').textContent = `${open.timeIn} น.`;
     $('#restDur').textContent = fmtDur(mins(open.startMs));
+    const subParts = [];
+    if (open.symptom) subParts.push(`อาการ: ${open.symptom}`);
+    if (open.medicine) subParts.push(`ยา: ${open.medicine}`);
+    const subEl = $('#restDetailSub');
+    subEl.textContent = subParts.join(' · ');
+    subEl.classList.toggle('hidden', !subParts.length);
     $('#exitNoteInput').value = '';
-    $('#exitStatusSelect').selectedIndex = 0;
+    const isRestVisit = String(open.type || '').includes('นอนพัก') || Boolean(open.bed);
+    $('#exitStatusSelect').value = isRestVisit ? 'อาการดีขึ้น กลับเข้าห้องเรียน' : 'รับบริการแล้ว กลับเข้าห้องเรียน';
   }
 
   if (cameraReady) setCamStatus(`เลือก: ${s._short}`, 'live');
@@ -1707,7 +1718,7 @@ $('#btnLearnFace').addEventListener('click', () => {
   appendLiveFaceToStudent(locked, lastLiveFace, false);
 });
 
-/* ---------- Save check-in & check-out ---------- */
+/* ---------- Save check-in & check-out (mandatory check-out for all visit types) ---------- */
 $('#recForm').addEventListener('submit', (e) => {
   e.preventDefault();
   if (!locked) return;
@@ -1717,8 +1728,8 @@ $('#recForm').addEventListener('submit', (e) => {
     feedback(false);
     return;
   }
-  if (types.includes('นอนพัก') && openFor(locked.code)) {
-    toast('นักเรียนคนนี้กำลังนอนพักอยู่แล้ว', 'bad');
+  if (openFor(locked.code)) {
+    toast('นักเรียนคนนี้อยู่ในห้องพยาบาลอยู่แล้ว กรุณากดบันทึกออกก่อน หรือแก้ไขรายการเดิม', 'bad');
     feedback(false);
     return;
   }
@@ -1742,8 +1753,8 @@ $('#recForm').addEventListener('submit', (e) => {
     id: `${now.getTime().toString(36)}-${locked.code}`,
     date: dateStr(now),
     timeIn: timeStr(now),
-    timeOut: resting ? '' : timeStr(now),
-    duration: resting ? '' : 0,
+    timeOut: '',
+    duration: '',
     code: locked.code,
     name: locked.name,
     room: locked.room,
@@ -1755,22 +1766,20 @@ $('#recForm').addEventListener('submit', (e) => {
     temp: tempStr,
     bp: bpStr,
     referral: $$('input[name="ref"]:checked').map((i) => i.value).join(', '),
-    exitStatus: resting ? '' : 'รับบริการแล้ว กลับเข้าห้องเรียน',
+    exitStatus: '',
     note: $('#note').value.trim(),
     method: lockedInfo.method || 'ค้นหาชื่อ',
     confidence: lockedInfo.confidence ?? '',
     staff: cfg.staff || '',
   };
 
-  if (resting) {
-    const o = getOpen();
-    o[rec.id] = {
-      id: rec.id, code: rec.code, name: rec.name, room: rec.room,
-      bed: rec.bed, timeIn: rec.timeIn, date: rec.date,
-      startMs: now.getTime(), symptom: rec.symptom,
-    };
-    setOpen(o);
-  }
+  const o = getOpen();
+  o[rec.id] = {
+    id: rec.id, code: rec.code, name: rec.name, room: rec.room,
+    bed: rec.bed, type: rec.type, timeIn: rec.timeIn, date: rec.date,
+    startMs: now.getTime(), symptom: rec.symptom, medicine: rec.medicine,
+  };
+  setOpen(o);
 
   const recs = getRecords();
   const { action: _a, ...stored } = rec;
@@ -1778,19 +1787,25 @@ $('#recForm').addEventListener('submit', (e) => {
   saveRecords(recs);
 
   enqueue(rec);
-  toast(`บันทึกข้อมูล ${locked._short || locked.name} แล้ว`, 'ok');
+  toast(`บันทึกเข้าห้องพยาบาล ${locked._short || locked.name} แล้ว (รอสแกน/กดออกเมื่อกลับ)`, 'ok');
   clearStudent(8500);
   renderRest();
   renderHistory();
 });
 
-function checkout(id, exitStatus = 'อาการดีขึ้น กลับเข้าห้องเรียน', exitNote = '') {
+function defaultExitStatusFor(entry) {
+  const isRest = String(entry?.type || '').includes('นอนพัก') || Boolean(entry?.bed);
+  return isRest ? 'อาการดีขึ้น กลับเข้าห้องเรียน' : 'รับบริการแล้ว กลับเข้าห้องเรียน';
+}
+
+function checkout(id, exitStatus = '', exitNote = '') {
   const o = getOpen();
   const r = o[id];
   const recs = getRecords();
   const rec = recs.find((x) => x.id === id);
   if (!r && !rec) return;
 
+  const finalExitStatus = exitStatus || defaultExitStatusFor(r || rec);
   const now = new Date();
   const tOut = timeStr(now);
   let dur = 0;
@@ -1806,12 +1821,12 @@ function checkout(id, exitStatus = 'อาการดีขึ้น กลั�
   if (rec) {
     rec.timeOut = tOut;
     rec.duration = dur;
-    rec.exitStatus = exitStatus;
+    rec.exitStatus = finalExitStatus;
     if (exitNote) rec.note = rec.note ? `${rec.note} | ${exitNote}` : exitNote;
     saveRecords(recs);
   }
 
-  enqueue({ action: 'checkout', id, timeOut: tOut, duration: dur, exitStatus, note: exitNote });
+  enqueue({ action: 'checkout', id, timeOut: tOut, duration: dur, exitStatus: finalExitStatus, note: exitNote });
   feedback(true);
   toast(`บันทึกออก ${(r || rec).name} (${fmtDur(dur)})`, 'ok');
   if (locked && locked.code === (r || rec).code) clearStudent(8500);
@@ -1824,7 +1839,12 @@ $('#btnCheckoutCurrent').addEventListener('click', () => {
   checkout(lockedInfo.open.id, $('#exitStatusSelect').value, $('#exitNoteInput').value.trim());
 });
 
-/* ---------- Resting view & Bed monitor ---------- */
+$('#btnEditCurrentOpen').addEventListener('click', () => {
+  if (!lockedInfo?.open) return;
+  openDetailModal(lockedInfo.open.id, true);
+});
+
+/* ---------- Active in-room view & Bed monitor ---------- */
 function renderRest() {
   const openMap = getOpen();
   const list = Object.values(openMap).sort((a, b) => a.startMs - b.startMs);
@@ -1862,7 +1882,7 @@ function renderRest() {
 
   const box = $('#restList');
   if (!list.length) {
-    box.innerHTML = '<div class="empty"><svg class="ic"><use href="#i-bed"/></svg><span>ไม่มีนักเรียนนอนพักอยู่ในขณะนี้</span></div>';
+    box.innerHTML = '<div class="empty"><svg class="ic"><use href="#i-clock"/></svg><span>ไม่มีนักเรียนอยู่ในห้องพยาบาลขณะนี้</span></div>';
     return;
   }
 
@@ -1872,12 +1892,17 @@ function renderRest() {
     const m = mins(r.startMs);
     const carry = r.date !== today ? '<span class="tag warn">ค้างจากวันก่อน</span>' : '';
     const bedTag = r.bed ? `<span class="tag info">${esc(r.bed)}</span>` : '';
+    const typeLabel = r.type || (r.bed ? 'นอนพัก' : '');
+    const typeTag = typeLabel ? `<span class="tag">${esc(typeLabel)}</span>` : '';
+    const subParts = [r.room, `เข้า ${r.timeIn} น.`];
+    if (r.symptom) subParts.push(r.symptom);
+    if (r.medicine) subParts.push(`ยา: ${r.medicine}`);
     return `
       <div class="rest-item" data-detail="${esc(r.id)}">
         <img src="${s?.photo || AVATAR_FALLBACK}" alt="" width="52" height="52">
         <div>
-          <div class="nm">${esc(r.name)} ${bedTag} ${carry}</div>
-          <div class="sub">${esc(r.room)} · เข้า ${esc(r.timeIn)} น.${r.symptom ? ` · ${esc(r.symptom)}` : ''}</div>
+          <div class="nm">${esc(r.name)} ${bedTag} ${typeTag} ${carry}</div>
+          <div class="sub">${esc(subParts.join(' · '))}</div>
         </div>
         <div class="side">
           <span class="dur ${m >= 60 ? 'long' : m >= 45 ? 'warn' : ''}">
@@ -1918,9 +1943,9 @@ function getFilteredRecords() {
       if (r.date < week) return false;
     }
 
-    const isResting = r.type.includes('นอนพัก') && !r.timeOut;
-    if (histFilter === 'resting' && !isResting) return false;
-    if (histFilter === 'done' && isResting) return false;
+    const isActive = !r.timeOut;
+    if (histFilter === 'resting' && !isActive) return false;
+    if (histFilter === 'done' && isActive) return false;
     if (histFilter === 'med' && !r.type.includes('รับยา') && !r.medicine) return false;
     if (histFilter === 'ref' && !r.referral) return false;
 
@@ -1963,16 +1988,16 @@ function renderHistory() {
   tabBadge.classList.toggle('hidden', todayCount === 0);
 
   const list = getFilteredRecords();
-  const restingNow = Object.keys(getOpen()).length;
+  const activeNow = Object.keys(getOpen()).length;
   const medsCount = list.filter((r) => r.type.includes('รับยา') || r.medicine).length;
-  const durs = list.filter((r) => r.type.includes('นอนพัก') && r.timeOut && r.duration !== '').map((r) => Number(r.duration));
+  const durs = list.filter((r) => r.timeOut && r.duration !== '' && r.duration != null).map((r) => Number(r.duration));
   const avgDur = durs.length ? Math.round(durs.reduce((a, b) => a + b, 0) / durs.length) : 0;
 
   $('#stats').innerHTML = `
     <div class="stat"><b>${list.length}</b><span>จำนวนรายการ</span></div>
-    <div class="stat"><b>${restingNow}</b><span>กำลังนอนพัก</span></div>
+    <div class="stat"><b>${activeNow}</b><span>อยู่ในห้องตอนนี้</span></div>
     <div class="stat"><b>${medsCount}</b><span>รายการรับยา</span></div>
-    <div class="stat"><b>${avgDur ? `${avgDur} น.` : '-'}</b><span>พักเฉลี่ย</span></div>`;
+    <div class="stat"><b>${durs.length ? `${avgDur} น.` : '-'}</b><span>ใช้เวลาเฉลี่ย</span></div>`;
 
   renderAnalytics(list);
 
@@ -1986,18 +2011,18 @@ function renderHistory() {
   const today = dateStr();
   box.innerHTML = list.map((r) => {
     const s = byCode.get(r.code);
-    const isResting = r.type.includes('นอนพัก') && !r.timeOut;
+    const isActive = !r.timeOut;
     const pend = qIds.has(r.id);
-    const statusTag = isResting
-      ? `<span class="tag info">${r.bed ? esc(r.bed) + ' · ' : ''}กำลังนอนพัก</span>`
+    const statusTag = isActive
+      ? `<span class="tag info">${r.bed ? esc(r.bed) + ' · ' : ''}อยู่ในห้อง</span>`
       : r.referral
         ? `<span class="tag warn">${esc(r.referral.split(',')[0])}</span>`
         : '<span class="tag ok">ออกแล้ว</span>';
 
-    const timeLine = isResting
-      ? `เข้า ${esc(r.timeIn)} น. · ยังพักอยู่`
-      : r.timeOut && r.timeOut !== r.timeIn
-        ? `เข้า ${esc(r.timeIn)} น. → ออก ${esc(r.timeOut)} น. (${fmtDur(r.duration)})`
+    const timeLine = isActive
+      ? `เข้า ${esc(r.timeIn)} น. · ยังไม่ออก`
+      : r.timeOut
+        ? `เข้า ${esc(r.timeIn)} น. → ออก ${esc(r.timeOut)} น. (${fmtDur(r.duration || 0)})`
         : `เวลา ${esc(r.timeIn)} น.`;
 
     const details = [r.type];
@@ -2067,7 +2092,7 @@ function openDetailModal(id, editMode = false) {
   if (!rec) return;
   const s = byCode.get(rec.code);
   const open = getOpen()[id];
-  const isResting = Boolean(open || (rec.type.includes('นอนพัก') && !rec.timeOut));
+  const isActive = Boolean(open || !rec.timeOut);
   const body = $('#detailBody');
 
   if (editMode) {
@@ -2116,11 +2141,18 @@ function openDetailModal(id, editMode = false) {
       target.note = $('#erNote').value.trim();
       saveRecords(recs);
       const o = getOpen();
-      if (o[id]) { o[id].bed = target.bed; o[id].symptom = target.symptom; setOpen(o); }
+      if (o[id]) {
+        o[id].type = target.type;
+        o[id].bed = target.bed;
+        o[id].symptom = target.symptom;
+        o[id].medicine = target.medicine;
+        setOpen(o);
+      }
       enqueue({ action: 'update', ...target });
       toast('อัปเดตรายละเอียดรายการแล้ว', 'ok');
       renderRest();
       renderHistory();
+      if (locked && locked.code === target.code) selectStudent(locked, lockedInfo);
       openDetailModal(id, false);
     });
     if (!detailDlg.open) detailDlg.showModal();
@@ -2128,9 +2160,10 @@ function openDetailModal(id, editMode = false) {
   }
 
   $('#detailTitle').textContent = 'รายละเอียดการเข้าใช้ห้องพยาบาล';
-  const liveDur = isResting && open?.startMs ? fmtDur(mins(open.startMs)) : fmtDur(rec.duration);
+  const liveDur = isActive && open?.startMs ? fmtDur(mins(open.startMs)) : fmtDur(rec.duration || 0);
   const vitalsStr = [rec.temp ? `${rec.temp} °C` : '', rec.bp ? `BP ${rec.bp} mmHg` : ''].filter(Boolean).join(' · ') || '-';
   const allergyText = [s?.allergy ? `แพ้: ${s.allergy}` : '', s?.chronic ? `โรคประจำตัว: ${s.chronic}` : ''].filter(Boolean).join(' · ');
+  const defExit = defaultExitStatusFor(rec);
 
   body.innerHTML = `
     <div class="detail-hero">
@@ -2146,7 +2179,7 @@ function openDetailModal(id, editMode = false) {
 
     <div class="timeline">
       <div class="tl-box"><span>เวลาเข้า</span><b>${esc(rec.timeIn || '-')} น.</b></div>
-      <div class="tl-box"><span>เวลาออก</span><b>${isResting ? 'กำลังพักอยู่' : `${esc(rec.timeOut || '-')} น.`}</b></div>
+      <div class="tl-box"><span>เวลาออก</span><b>${isActive ? 'ยังไม่ออก' : `${esc(rec.timeOut || '-')} น.`}</b></div>
       <div class="tl-box"><span>ระยะเวลา</span><b>${esc(liveDur)}</b></div>
     </div>
 
@@ -2157,20 +2190,22 @@ function openDetailModal(id, editMode = false) {
       <div class="d-row"><span>ยาที่ได้รับ</span><b>${esc(rec.medicine || '-')}</b></div>
       <div class="d-row"><span>สัญญาณชีพ</span><b>${esc(vitalsStr)}</b></div>
       <div class="d-row"><span>การส่งต่อ / แจ้ง</span><b>${esc(rec.referral || '-')}</b></div>
-      <div class="d-row"><span>สถานะตอนออก</span><b>${esc(rec.exitStatus || (isResting ? 'กำลังนอนพักในห้องพยาบาล' : '-'))}</b></div>
+      <div class="d-row"><span>สถานะตอนออก</span><b>${esc(rec.exitStatus || (isActive ? 'อยู่ในห้องพยาบาล' : '-'))}</b></div>
       <div class="d-row"><span>หมายเหตุ</span><b>${esc(rec.note || '-')}</b></div>
       <div class="d-row"><span>วิธีระบุตัวตน</span><b>${esc(rec.method || '-')}${rec.confidence ? ` (${rec.confidence}%)` : ''}</b></div>
       <div class="d-row"><span>ผู้บันทึก</span><b>${esc(rec.staff || '-')}</b></div>
       ${s?.phone ? `<div class="d-row"><span>เบอร์ฉุกเฉิน</span><b><a href="tel:${esc(s.phone)}">${esc(s.phone)}</a></b></div>` : ''}
     </div>
 
-    ${isResting ? `
+    ${isActive ? `
       <div class="notice" style="margin-top:12px">
         <div class="exit-opts">
           <select id="dlgExitStatus" class="input sm-input">
-            <option value="อาการดีขึ้น กลับเข้าห้องเรียน">อาการดีขึ้น กลับเข้าห้องเรียน</option>
+            <option value="รับบริการแล้ว กลับเข้าห้องเรียน" ${defExit === 'รับบริการแล้ว กลับเข้าห้องเรียน' ? 'selected' : ''}>รับบริการแล้ว กลับเข้าห้องเรียน</option>
+            <option value="อาการดีขึ้น กลับเข้าห้องเรียน" ${defExit === 'อาการดีขึ้น กลับเข้าห้องเรียน' ? 'selected' : ''}>อาการดีขึ้น กลับเข้าห้องเรียน</option>
             <option value="ผู้ปกครองมารับกลับบ้าน">ผู้ปกครองมารับกลับบ้าน</option>
             <option value="ส่งต่อโรงพยาบาล">ส่งต่อโรงพยาบาล</option>
+            <option value="ออกตามเวลาที่กำหนด">ออกตามเวลาที่กำหนด</option>
           </select>
           <input id="dlgExitNote" class="input sm-input" placeholder="หมายเหตุตอนออก (ถ้ามี)">
         </div>
@@ -2185,7 +2220,7 @@ function openDetailModal(id, editMode = false) {
       </div>
     </div>`;
 
-  if (isResting) {
+  if (isActive) {
     $('#btnDlgCheckout').addEventListener('click', () => {
       checkout(id, $('#dlgExitStatus').value, $('#dlgExitNote').value.trim());
       openDetailModal(id, false);
@@ -2357,6 +2392,7 @@ async function pullFromSheets(silent = false) {
           const start = new Date(`${r.date}T${String(h || 0).padStart(2, '0')}:${String(m || 0).padStart(2, '0')}:00+07:00`).getTime();
           o[r.id] = {
             id: r.id, code: r.code, name: r.name, room: r.room, bed: r.bed || '',
+            type: r.type || '', medicine: r.medicine || '',
             timeIn: r.timeIn, date: r.date, startMs: Number.isFinite(start) ? start : Date.now(), symptom: r.symptom,
           };
           changed = true;
@@ -2368,9 +2404,15 @@ async function pullFromSheets(silent = false) {
     if (histRes?.ok && Array.isArray(histRes.rows)) {
       const recs = getRecords();
       const map = new Map(recs.map((x) => [x.id, x]));
+      const o = getOpen();
+      let openChanged = false;
       for (const row of histRes.rows) {
-        if (row.id && !map.has(row.id)) map.set(row.id, row);
+        if (!row.id) continue;
+        const prev = map.get(row.id);
+        if (!prev || (!prev.timeOut && row.timeOut)) map.set(row.id, row);
+        if (row.timeOut && o[row.id]) { delete o[row.id]; openChanged = true; }
       }
+      if (openChanged) { setOpen(o); renderRest(); }
       saveRecords([...map.values()]);
       renderHistory();
     }
