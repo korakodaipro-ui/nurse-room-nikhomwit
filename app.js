@@ -109,11 +109,11 @@ const DEFAULT_STUDENT_USER = 'นักเรียน';
 const DEFAULT_STUDENT_PASS = '12345678';
 const DEFAULT_ACCOUNTS = [
   { id: 'admin-main', username: 'คุณครู', name: 'คุณครู / พยาบาลห้องพยาบาล', role: 'admin', pin: '888888' },
-  { id: 'volunteer-rsr', username: 'ยุวอาสา', name: 'ยุวอาสา รสร', role: 'volunteer', pin: '112233' },
+  { id: 'volunteer-yrs', username: 'ยรส', name: 'ยุวอาสา ยรส', role: 'volunteer', pin: '112233' },
 ];
 function roleLabel(role) {
   if (role === 'admin') return 'คุณครู / พยาบาลแอดมิน';
-  if (role === 'volunteer') return 'ยุวอาสา รสร';
+  if (role === 'volunteer') return 'ยุวอาสา ยรส';
   return 'ครูเวร / เจ้าหน้าที่';
 }
 
@@ -141,23 +141,32 @@ if (!cfg.beds || cfg.beds < 1) cfg.beds = 6;
 if (cfg.thr < 0.40 || cfg.thr > 0.60) cfg.thr = 0.50;
 if (!cfg.studentUser) cfg.studentUser = DEFAULT_STUDENT_USER;
 if (!cfg.studentPass) cfg.studentPass = DEFAULT_STUDENT_PASS;
+if (cfg.staff === 'ยุวอาสา รสร') { cfg.staff = 'ยุวอาสา ยรส'; LS.set('nr_cfg', cfg); }
 function saveCfg() { LS.set('nr_cfg', cfg); }
 
 function getAccounts() {
   const list = LS.get('nr_accounts', null);
   let raw = Array.isArray(list) && list.length ? list : DEFAULT_ACCOUNTS.map((a) => ({ ...a }));
-  raw = raw.map((a) => ({
-    ...a,
-    username: a.username || (a.id === 'admin-main' ? 'คุณครู' : a.name),
-  }));
-  // Auto-add default ยุวอาสา รสร account once on existing devices upgrading from older versions
-  if (!LS.get('nr_rsr_seeded', false)) {
-    if (!raw.some((a) => a.role === 'volunteer' || a.id === 'volunteer-rsr')) {
-      raw.push({ ...DEFAULT_ACCOUNTS[1] });
-      LS.set('nr_accounts', raw);
+  let mutated = false;
+  raw = raw.map((a) => {
+    const next = { ...a, username: a.username || (a.id === 'admin-main' ? 'คุณครู' : a.name) };
+    if (next.id === 'volunteer-rsr' || next.name === 'ยุวอาสา รสร') {
+      next.id = 'volunteer-yrs';
+      next.username = 'ยรส';
+      next.name = 'ยุวอาสา ยรส';
+      mutated = true;
     }
-    LS.set('nr_rsr_seeded', true);
+    return next;
+  });
+  // Auto-add default ยุวอาสา ยรส account once on existing devices upgrading from older versions
+  if (!LS.get('nr_yrs_seeded', false)) {
+    if (!raw.some((a) => a.role === 'volunteer' || a.id === 'volunteer-yrs')) {
+      raw.push({ ...DEFAULT_ACCOUNTS[1] });
+      mutated = true;
+    }
+    LS.set('nr_yrs_seeded', true);
   }
+  if (mutated) LS.set('nr_accounts', raw);
   return raw;
 }
 function setAccounts(list) { LS.set('nr_accounts', list); }
@@ -634,7 +643,7 @@ function authenticateCredentials(rawUser, rawPass) {
     const uname = String(a.username || '').trim();
     const isMatchUser = uname === u || uname.toLowerCase() === u.toLowerCase()
       || (a.id === 'admin-main' && (u.toLowerCase() === 'admin' || u === 'แอดมิน'))
-      || (a.id === 'volunteer-rsr' && (u === 'ยุวอาสา รสร' || u === 'รสร' || u.toLowerCase() === 'rsr'));
+      || (a.id === 'volunteer-yrs' && (u === 'ยุวอาสา' || u === 'ยุวอาสา ยรส' || u === 'ยรส' || u.toLowerCase() === 'yrs'));
     return isMatchUser && String(a.pin) === p;
   });
   if (matched) {

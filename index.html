@@ -77,7 +77,7 @@
       <label class="field">
         <span class="field-label">ชื่อผู้ใช้</span>
         <span class="input-icon"><svg class="ic"><use href="#i-user"/></svg>
-          <input id="loginUser" type="text" autocomplete="username" placeholder="เช่น นักเรียน, ยุวอาสา หรือ คุณครู" required></span>
+          <input id="loginUser" type="text" autocomplete="username" placeholder="เช่น นักเรียน, ยรส หรือ คุณครู" required></span>
       </label>
       <label class="field" style="margin-top:12px">
         <span class="field-label">รหัสผ่าน</span>
@@ -323,7 +323,7 @@
               <label class="field"><span class="field-label">สิทธิ์การใช้งาน</span>
                 <select id="accRole" class="input">
                   <option value="admin">คุณครู / พยาบาลแอดมิน (จัดการได้ทั้งหมด)</option>
-                  <option value="volunteer">ยุวอาสา รสร (ช่วยดูแล ลงอาการ/ยา ดูประวัติ และเก็บใบหน้า)</option>
+                  <option value="volunteer">ยุวอาสา ยรส (ช่วยดูแล ลงอาการ/ยา ดูประวัติ และเก็บใบหน้า)</option>
                   <option value="staff">ครูเวร / เจ้าหน้าที่ (ลงอาการ/ยา และดูประวัติ)</option>
                 </select></label>
               <label class="field"><span class="field-label">รหัสผ่าน (4–16 ตัวอักษรหรือตัวเลข)</span>
@@ -423,7 +423,7 @@
 
           <!-- โหมดนักเรียน: ยืนยันเข้าห้องพยาบาล 1 คลิก (พี่พยาบาล/ยุวอาสาจะลงอาการและยาให้ภายหลัง) -->
           <div id="studentCheckinCard" class="kiosk-card hidden">
-            <p class="kiosk-desc">ตรวจสอบชื่อและรูปของตนเองให้ถูกต้อง แล้วกดยืนยันเข้าห้องพยาบาล (พี่พยาบาลหรือยุวอาสา รสร จะลงอาการและยาให้)</p>
+            <p class="kiosk-desc">ตรวจสอบชื่อและรูปของตนเองให้ถูกต้อง แล้วกดยืนยันเข้าห้องพยาบาล (พี่พยาบาลหรือยุวอาสา ยรส จะลงอาการและยาให้)</p>
             <button class="btn primary lg block" id="btnStudentCheckin" type="button"><svg class="ic"><use href="#i-check"/></svg>ยืนยันเข้าห้องพยาบาล</button>
             <button class="btn ghost block" id="btnStudentCancel" type="button" style="margin-top:8px">ไม่ใช่ฉัน · สแกนใหม่อีกครั้ง</button>
           </div>
