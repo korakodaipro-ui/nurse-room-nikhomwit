@@ -3471,7 +3471,6 @@ function openQrModal() {
   if (!qrDlg.open) qrDlg.showModal();
 }
 
-$('#btnOpenQrLock').addEventListener('click', openQrModal);
 $('#btnTopQr').addEventListener('click', openQrModal);
 $('#btnOpenQrAdmin').addEventListener('click', openQrModal);
 $('#btnCloseQr').addEventListener('click', () => qrDlg.close());
