@@ -1934,13 +1934,69 @@ function roundRectPath(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function tracePoints(ctx, pts, scale, close = false) {
+function traceSmooth(ctx, pts, scale, close = false) {
   if (!pts.length) return;
   ctx.beginPath();
-  ctx.moveTo(pts[0].x * scale, pts[0].y * scale);
-  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x * scale, pts[i].y * scale);
-  if (close) ctx.closePath();
+  if (pts.length < 3) {
+    ctx.moveTo(pts[0].x * scale, pts[0].y * scale);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x * scale, pts[i].y * scale);
+  } else if (close) {
+    const firstMidX = ((pts[pts.length - 1].x + pts[0].x) / 2) * scale;
+    const firstMidY = ((pts[pts.length - 1].y + pts[0].y) / 2) * scale;
+    ctx.moveTo(firstMidX, firstMidY);
+    for (let i = 0; i < pts.length; i++) {
+      const curr = pts[i];
+      const next = pts[(i + 1) % pts.length];
+      ctx.quadraticCurveTo(curr.x * scale, curr.y * scale, ((curr.x + next.x) / 2) * scale, ((curr.y + next.y) / 2) * scale);
+    }
+    ctx.closePath();
+  } else {
+    ctx.moveTo(pts[0].x * scale, pts[0].y * scale);
+    for (let i = 1; i < pts.length - 1; i++) {
+      const xc = ((pts[i].x + pts[i + 1].x) / 2) * scale;
+      const yc = ((pts[i].y + pts[i + 1].y) / 2) * scale;
+      ctx.quadraticCurveTo(pts[i].x * scale, pts[i].y * scale, xc, yc);
+    }
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last.x * scale, last.y * scale);
+  }
   ctx.stroke();
+}
+
+function drawEarContour(ctx, topPt, midPt, lobePt, sideSign, scale, ux, uy, vx, vy, iod) {
+  const earW = iod * 0.25 * scale;
+  const tx = topPt.x * scale, ty = topPt.y * scale;
+  const mx = midPt.x * scale, my = midPt.y * scale;
+  const lx = lobePt.x * scale, ly = lobePt.y * scale;
+  const ox = ux * sideSign, oy = uy * sideSign;
+
+  // Anatomical outer ear curve (helix -> earlobe)
+  ctx.beginPath();
+  ctx.moveTo(tx, ty);
+  ctx.bezierCurveTo(
+    tx + ox * earW * 0.92 - vx * earW * 0.36,
+    ty + oy * earW * 0.92 - vy * earW * 0.36,
+    mx + ox * earW * 1.18 + vx * earW * 0.08,
+    my + oy * earW * 1.18 + vy * earW * 0.08,
+    lx + ox * earW * 0.44 + vx * earW * 0.24,
+    ly + oy * earW * 0.44 + vy * earW * 0.24,
+  );
+  ctx.quadraticCurveTo(lx + ox * earW * 0.14 + vx * earW * 0.16, ly + oy * earW * 0.14 + vy * earW * 0.16, lx, ly);
+  ctx.stroke();
+
+  // Inner antihelix accent arc
+  ctx.save();
+  ctx.globalAlpha *= 0.55;
+  ctx.beginPath();
+  ctx.moveTo(tx + ox * earW * 0.20 + vx * earW * 0.14, ty + oy * earW * 0.20 + vy * earW * 0.14);
+  ctx.quadraticCurveTo(
+    mx + ox * earW * 0.66,
+    my + oy * earW * 0.66,
+    lx + ox * earW * 0.16 - vx * earW * 0.06,
+    ly + oy * earW * 0.16 - vy * earW * 0.06,
+  );
+  ctx.stroke();
+  ctx.restore();
 }
 
 const CONTOUR_JAW_EAR = [1, 9, 10, 11, 12, 13, 14, 15, 16, 2, 3, 4, 5, 6, 7, 8, 0, 24, 23, 22, 21, 20, 19, 18, 32, 31, 30, 29, 28, 27, 26, 25, 17];
@@ -1951,6 +2007,13 @@ const CONTOUR_RBROW = [97, 102, 103, 104, 105, 101, 100, 99, 98];
 const CONTOUR_NOSE_BRIDGE = [72, 73, 74, 86];
 const CONTOUR_NOSE_BASE = [77, 78, 79, 80, 85, 84, 83];
 const CONTOUR_MOUTH_OUTER = [52, 64, 63, 71, 67, 68, 61, 58, 59, 53, 56, 55];
+const CONTOUR_MOUTH_INNER = [52, 65, 54, 60, 57, 69, 61];
+const HUD_MESH_106 = [
+  [43, 35], [49, 40], [46, 39], [97, 89], [104, 94], [101, 93],
+  [46, 72], [97, 72], [39, 72], [89, 72], [39, 77], [89, 83],
+  [35, 1], [93, 17], [35, 12], [93, 28], [12, 77], [28, 83],
+  [77, 52], [83, 61], [52, 4], [61, 20], [53, 0], [86, 52], [86, 61],
+];
 
 function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = false) {
   const v = $('#video');
@@ -1972,63 +2035,199 @@ function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = fals
   const corner = Math.max(18, Math.min(34, Math.min(w, h) * 0.22));
   const rad = 12;
 
+  // Holographic HUD palette mapped from scan state color (emerald = matched, red = unknown, cyan = scanning)
+  const isMatched = String(color).includes('150');
+  const isUnknown = String(color).includes('hsl(0');
+  const hudAccent = isMatched ? '#2ee89a' : isUnknown ? '#ff5c6c' : '#38f2e6';
+  const hudMid = isMatched ? 'rgba(46,232,154,0.78)' : isUnknown ? 'rgba(255,92,108,0.75)' : 'rgba(56,242,230,0.78)';
+  const hudSoft = isMatched ? 'rgba(46,232,154,0.18)' : isUnknown ? 'rgba(255,92,108,0.18)' : 'rgba(56,242,230,0.18)';
+  const hudFill = isMatched ? 'rgba(46,232,154,0.10)' : isUnknown ? 'rgba(255,92,108,0.10)' : 'rgba(56,242,230,0.10)';
+  const allowGlow = !(cfg.lite || runtimeLiteDetector);
+  const lw = Math.max(1.3, c.width / 460);
+
   ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
   if (cfg.landmarks && Array.isArray(pts106OrLm) && pts106OrLm.length >= 106) {
     const p = pts106OrLm;
     const pick = (idxs) => idxs.map((i) => p[i]);
-    const lw = Math.max(1.4, c.width / 540);
+    const le = p[38], re = p[88];
+    const iod = Math.hypot(re.x - le.x, re.y - le.y) || 60;
+    const ux = (re.x - le.x) / iod, uy = (re.y - le.y) / iod;
+    const vx = -uy, vy = ux;
 
-    // 1. Ear-to-ear face & jawline contour
-    ctx.strokeStyle = 'rgba(255,255,255,0.42)';
-    ctx.lineWidth = lw;
-    tracePoints(ctx, pick(CONTOUR_JAW_EAR), scale, false);
+    // 1) Thin futuristic biometric triangulation web
+    ctx.strokeStyle = hudSoft;
+    ctx.lineWidth = Math.max(0.75, lw * 0.62);
+    ctx.beginPath();
+    for (const [a, b] of HUD_MESH_106) {
+      ctx.moveTo(p[a].x * scale, p[a].y * scale);
+      ctx.lineTo(p[b].x * scale, p[b].y * scale);
+    }
+    ctx.stroke();
 
-    // 2. Full eyebrow outlines + nose bridge & nostrils
-    ctx.strokeStyle = 'rgba(255,255,255,0.78)';
-    ctx.lineWidth = lw * 1.1;
-    tracePoints(ctx, pick(CONTOUR_LBROW), scale, true);
-    tracePoints(ctx, pick(CONTOUR_RBROW), scale, true);
-    tracePoints(ctx, pick(CONTOUR_NOSE_BRIDGE), scale, false);
-    tracePoints(ctx, pick(CONTOUR_NOSE_BASE), scale, false);
+    // 2) Smooth rounded cranial forehead dome arc connecting left & right ear tops
+    const lCtrl = { x: p[1].x - vx * iod * 0.96 + ux * iod * 0.24, y: p[1].y - vy * iod * 0.96 + uy * iod * 0.24 };
+    const rCtrl = { x: p[17].x - vx * iod * 0.96 - ux * iod * 0.24, y: p[17].y - vy * iod * 0.96 - uy * iod * 0.24 };
+    ctx.save();
+    ctx.strokeStyle = hudMid;
+    ctx.lineWidth = lw * 1.0;
+    ctx.setLineDash([Math.max(4, lw * 3), Math.max(3, lw * 2.2)]);
+    ctx.beginPath();
+    ctx.moveTo(p[1].x * scale, p[1].y * scale);
+    ctx.bezierCurveTo(lCtrl.x * scale, lCtrl.y * scale, rCtrl.x * scale, rCtrl.y * scale, p[17].x * scale, p[17].y * scale);
+    ctx.stroke();
+    ctx.restore();
 
-    // 3. Outer mouth contour (hidden when focusing upper face/mask)
-    if (!upperFocus) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.52)';
-      tracePoints(ctx, pick(CONTOUR_MOUTH_OUTER), scale, true);
+    if (allowGlow) {
+      ctx.shadowColor = hudAccent;
+      ctx.shadowBlur = Math.max(5, lw * 3.8);
     }
 
-    // 4. Precision eye contours + pupil & ear-anchor dots
-    ctx.strokeStyle = color;
-    ctx.lineWidth = Math.max(2, c.width / 380);
-    tracePoints(ctx, pick(CONTOUR_LEYE), scale, true);
-    tracePoints(ctx, pick(CONTOUR_REYE), scale, true);
+    // 3) Face & jawline contour
+    ctx.strokeStyle = hudMid;
+    ctx.lineWidth = lw * 1.3;
+    traceSmooth(ctx, pick(CONTOUR_JAW_EAR), scale, false);
 
-    ctx.fillStyle = color;
-    const dotR = Math.max(2.8, c.width / 270);
-    for (const pt of [p[38], p[88], p[86], p[1], p[17]]) {
+    // 4) Left & Right Ear anatomical silhouettes
+    ctx.strokeStyle = hudAccent;
+    ctx.lineWidth = lw * 1.35;
+    drawEarContour(ctx, p[9], p[11], p[14], -1, scale, ux, uy, vx, vy, iod);
+    drawEarContour(ctx, p[25], p[27], p[30], +1, scale, ux, uy, vx, vy, iod);
+
+    // 5) Full Eyebrows (glowing outline + soft translucent holographic fill)
+    ctx.strokeStyle = hudAccent;
+    ctx.fillStyle = hudFill;
+    ctx.lineWidth = lw * 1.2;
+    traceSmooth(ctx, pick(CONTOUR_LBROW), scale, true); ctx.fill();
+    traceSmooth(ctx, pick(CONTOUR_RBROW), scale, true); ctx.fill();
+
+    // 6) Nose bridge + nostrils
+    ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+    ctx.lineWidth = lw * 1.15;
+    traceSmooth(ctx, pick(CONTOUR_NOSE_BRIDGE), scale, false);
+    traceSmooth(ctx, pick(CONTOUR_NOSE_BASE), scale, false);
+
+    // 7) Outer & inner mouth contours (dashed & subtle if mask/lower-face occlusion detected)
+    ctx.save();
+    if (upperFocus) {
+      ctx.setLineDash([Math.max(3, lw * 2.2), Math.max(3, lw * 2.2)]);
+      ctx.globalAlpha = 0.45;
+    }
+    ctx.strokeStyle = hudMid;
+    ctx.lineWidth = lw * 1.2;
+    traceSmooth(ctx, pick(CONTOUR_MOUTH_OUTER), scale, true);
+    ctx.strokeStyle = 'rgba(255,255,255,0.72)';
+    ctx.lineWidth = lw * 0.8;
+    traceSmooth(ctx, pick(CONTOUR_MOUTH_INNER), scale, false);
+    ctx.restore();
+
+    // 8) Precision Eyes + futuristic iris targeting reticles
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = lw * 1.35;
+    traceSmooth(ctx, pick(CONTOUR_LEYE), scale, true);
+    traceSmooth(ctx, pick(CONTOUR_REYE), scale, true);
+
+    const irisR = Math.max(3.8, iod * 0.115 * scale);
+    ctx.strokeStyle = hudAccent;
+    ctx.lineWidth = lw * 1.05;
+    for (const pupil of [le, re]) {
+      const px = pupil.x * scale, py = pupil.y * scale;
+      ctx.beginPath(); ctx.arc(px, py, irisR, 0, Math.PI * 2); ctx.stroke();
       ctx.beginPath();
-      ctx.arc(pt.x * scale, pt.y * scale, dotR, 0, Math.PI * 2);
+      ctx.moveTo(px - irisR * 1.45, py); ctx.lineTo(px - irisR * 0.72, py);
+      ctx.moveTo(px + irisR * 0.72, py); ctx.lineTo(px + irisR * 1.45, py);
+      ctx.moveTo(px, py - irisR * 1.45); ctx.lineTo(px, py - irisR * 0.72);
+      ctx.moveTo(px, py + irisR * 0.72); ctx.lineTo(px, py + irisR * 1.45);
+      ctx.stroke();
+    }
+
+    // 9) Key glowing biometric anchor nodes (pupils, nose tip, brow arches, mouth corners, ears, chin)
+    ctx.fillStyle = '#ffffff';
+    const dotR = Math.max(2.0, lw * 1.3);
+    for (const idx of [38, 88, 86, 49, 104, 52, 61, 9, 14, 25, 30, 0]) {
+      ctx.beginPath();
+      ctx.arc(p[idx].x * scale, p[idx].y * scale, dotR, 0, Math.PI * 2);
       ctx.fill();
     }
-  } else if (cfg.landmarks && pts106OrLm?.positions?.length >= 68) {
-    const p = pts106OrLm.positions;
-    ctx.strokeStyle = 'rgba(255,255,255,0.72)';
-    ctx.lineWidth = Math.max(1.5, c.width / 520);
-    tracePoints(ctx, p.slice(17, 22), scale, false);
-    tracePoints(ctx, p.slice(22, 27), scale, false);
-    tracePoints(ctx, p.slice(27, 31), scale, false);
-    if (!upperFocus) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
-      tracePoints(ctx, p.slice(48, 60), scale, true);
+
+    // 10) Animated holographic scan-beam sweep while actively scanning
+    if (!isMatched && !isUnknown) {
+      const sweep = 0.5 - 0.5 * Math.cos((performance.now() % 2200) / 2200 * Math.PI * 2);
+      const sy = y + h * (0.08 + sweep * 0.84);
+      const bandH = Math.max(14, h * 0.11);
+      const grad = ctx.createLinearGradient(0, sy - bandH, 0, sy + bandH);
+      grad.addColorStop(0, 'rgba(56,242,230,0)');
+      grad.addColorStop(0.5, 'rgba(56,242,230,0.22)');
+      grad.addColorStop(1, 'rgba(56,242,230,0)');
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = grad;
+      ctx.fillRect(x, sy - bandH, w, bandH * 2);
+      ctx.strokeStyle = hudAccent;
+      ctx.lineWidth = lw;
+      ctx.beginPath(); ctx.moveTo(x + 6, sy); ctx.lineTo(x + w - 6, sy); ctx.stroke();
     }
-    ctx.strokeStyle = color;
-    ctx.lineWidth = Math.max(2, c.width / 380);
-    tracePoints(ctx, p.slice(36, 42), scale, true);
-    tracePoints(ctx, p.slice(42, 48), scale, true);
+  } else if (cfg.landmarks && pts106OrLm?.positions?.length >= 68) {
+    // Matching futuristic biometric HUD for 68-pt fallback (low-RAM phones)
+    const p = pts106OrLm.positions;
+    const le = ptAvg(p.slice(36, 42));
+    const re = ptAvg(p.slice(42, 48));
+    const iod = Math.hypot(re.x - le.x, re.y - le.y) || 60;
+    const ux = (re.x - le.x) / iod, uy = (re.y - le.y) / iod;
+    const vx = -uy, vy = ux;
+
+    const lCtrl = { x: p[0].x - vx * iod * 0.92 + ux * iod * 0.24, y: p[0].y - vy * iod * 0.92 + uy * iod * 0.24 };
+    const rCtrl = { x: p[16].x - vx * iod * 0.92 - ux * iod * 0.24, y: p[16].y - vy * iod * 0.92 - uy * iod * 0.24 };
+    ctx.save();
+    ctx.strokeStyle = hudMid;
+    ctx.lineWidth = lw;
+    ctx.setLineDash([Math.max(4, lw * 3), Math.max(3, lw * 2.2)]);
+    ctx.beginPath();
+    ctx.moveTo(p[0].x * scale, p[0].y * scale);
+    ctx.bezierCurveTo(lCtrl.x * scale, lCtrl.y * scale, rCtrl.x * scale, rCtrl.y * scale, p[16].x * scale, p[16].y * scale);
+    ctx.stroke();
+    ctx.restore();
+
+    if (allowGlow) {
+      ctx.shadowColor = hudAccent;
+      ctx.shadowBlur = Math.max(5, lw * 3.5);
+    }
+    ctx.strokeStyle = hudMid;
+    ctx.lineWidth = lw * 1.25;
+    traceSmooth(ctx, p.slice(0, 17), scale, false);
+
+    ctx.strokeStyle = hudAccent;
+    ctx.lineWidth = lw * 1.3;
+    drawEarContour(ctx, p[0], p[1], p[3], -1, scale, ux, uy, vx, vy, iod);
+    drawEarContour(ctx, p[16], p[15], p[13], +1, scale, ux, uy, vx, vy, iod);
+
+    traceSmooth(ctx, p.slice(17, 22), scale, false);
+    traceSmooth(ctx, p.slice(22, 27), scale, false);
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+    traceSmooth(ctx, p.slice(27, 31), scale, false);
+    traceSmooth(ctx, p.slice(31, 36), scale, false);
+
+    if (!upperFocus) {
+      ctx.strokeStyle = hudMid;
+      traceSmooth(ctx, p.slice(48, 60), scale, true);
+    }
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = lw * 1.35;
+    traceSmooth(ctx, p.slice(36, 42), scale, true);
+    traceSmooth(ctx, p.slice(42, 48), scale, true);
+
+    const irisR = Math.max(3.8, iod * 0.115 * scale);
+    ctx.strokeStyle = hudAccent;
+    ctx.lineWidth = lw;
+    for (const pupil of [le, re]) {
+      ctx.beginPath(); ctx.arc(pupil.x * scale, pupil.y * scale, irisR, 0, Math.PI * 2); ctx.stroke();
+    }
   }
 
-  ctx.strokeStyle = color;
-  ctx.lineWidth = Math.max(3, Math.round(c.width / 220));
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = isMatched ? color : hudAccent;
+  ctx.lineWidth = Math.max(2.6, Math.round(c.width / 230));
   ctx.lineCap = 'round';
   const corners = [
     [x, y + corner, x, y, x + corner, y],
