@@ -111,6 +111,8 @@ const cfg = Object.assign(
     sound: true,
     lite: false,
     landmarks: true,
+    highAcc: true,
+    autoLearn: true,
     beds: 6,
     symptoms: [...DEFAULT_SYMPTOMS],
     meds: [...DEFAULT_MEDS],
@@ -292,6 +294,8 @@ let histRange = 'today';
 let histDate = '';
 let histFilter = 'all';
 let adminStudentFilter = 'all';
+let adminGradeFilter = 'all';
+let lastLiveFace = null; // { desc, geo, photo, ts }
 
 /* ---------- 68-point Eye & Facial Geometry Analysis ---------- */
 function ptDist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
@@ -345,8 +349,8 @@ function analyzeFaceLandmarks(lm) {
 
   return {
     ear,
-    eyesOpen: ear >= 0.135,
-    frontal: yawRatio >= 0.56 && yawRatio <= 1.78 && rollDeg <= 24,
+    eyesOpen: ear >= 0.13,
+    frontal: yawRatio >= 0.54 && yawRatio <= 1.85 && rollDeg <= 26,
     yawRatio,
     rollDeg,
     geo,
@@ -363,11 +367,12 @@ function geoDistance(a, b) {
   return Math.sqrt(sum);
 }
 
-/* ---------- Preload full 68-pt models ---------- */
+/* ---------- Preload SSD MobileNet v1 + Tiny + 68-pt Landmark + Recognition ---------- */
 let modelsPromise = null;
 function preloadModels() {
   if (!modelsPromise) {
     modelsPromise = Promise.all([
+      faceapi.nets.ssdMobilenetv1.loadFromUri('models'),
       faceapi.nets.tinyFaceDetector.loadFromUri('models'),
       faceapi.nets.faceLandmark68Net.loadFromUri('models'),
       faceapi.nets.faceRecognitionNet.loadFromUri('models'),
@@ -377,7 +382,7 @@ function preloadModels() {
         try {
           const c = document.createElement('canvas');
           c.width = 64; c.height = 64;
-          faceapi.detectSingleFace(c, new faceapi.TinyFaceDetectorOptions({ inputSize: 128, scoreThreshold: 0.9 })).catch(() => {});
+          faceapi.detectSingleFace(c, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.9 })).catch(() => {});
         } catch { /* ignore */ }
       };
       if ('requestIdleCallback' in window) window.requestIdleCallback(warm);
@@ -598,22 +603,36 @@ $('#btnPause').addEventListener('click', () => {
   }
 });
 
-// Gently brighten very dark frames on the offscreen scan canvas only
+// Center-weighted backlight compensation + subtle white balance on offscreen scan canvas
 function autoEnhanceOffscreen(ctx, w, h) {
   const img = ctx.getImageData(0, 0, w, h);
   const d = img.data;
-  let sum = 0, cnt = 0;
-  for (let i = 0; i < d.length; i += 64) {
-    sum += d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
-    cnt++;
+  const x0 = Math.floor(w * 0.22), x1 = Math.floor(w * 0.78);
+  const y0 = Math.floor(h * 0.16), y1 = Math.floor(h * 0.84);
+  let sumL = 0, sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+  for (let y = y0; y < y1; y += 3) {
+    const row = y * w;
+    for (let x = x0; x < x1; x += 3) {
+      const i = (row + x) * 4;
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      sumR += r; sumG += g; sumB += b;
+      sumL += r * 0.299 + g * 0.587 + b * 0.114;
+      cnt++;
+    }
   }
-  const avg = cnt ? sum / cnt : 128;
-  if (avg >= 90) return;
-  const gain = Math.min(1.55, 115 / Math.max(30, avg));
+  if (!cnt) return;
+  const avgL = sumL / cnt;
+  const avgR = sumR / cnt, avgG = sumG / cnt, avgB = sumB / cnt;
+  const avgRGB = (avgR + avgG + avgB) / 3 || 1;
+  // Soft white-balance correction (35% strength so skin tones stay natural)
+  const wbR = 1 + (Math.min(1.25, Math.max(0.8, avgRGB / (avgR || 1))) - 1) * 0.35;
+  const wbG = 1 + (Math.min(1.25, Math.max(0.8, avgRGB / (avgG || 1))) - 1) * 0.35;
+  const wbB = 1 + (Math.min(1.25, Math.max(0.8, avgRGB / (avgB || 1))) - 1) * 0.35;
+  const gain = avgL < 105 ? Math.min(1.75, 126 / Math.max(26, avgL)) : 1;
+  if (gain === 1 && Math.abs(wbR - 1) < 0.04 && Math.abs(wbB - 1) < 0.04) return;
+  const gR = gain * wbR, gG = gain * wbG, gB = gain * wbB;
   for (let i = 0; i < d.length; i += 4) {
-    const r = d[i] * gain;
-    const g = d[i + 1] * gain;
-    const b = d[i + 2] * gain;
+    const r = d[i] * gR, g = d[i + 1] * gG, b = d[i + 2] * gB;
     d[i] = r > 255 ? 255 : r;
     d[i + 1] = g > 255 ? 255 : g;
     d[i + 2] = b > 255 ? 255 : b;
@@ -621,9 +640,52 @@ function autoEnhanceOffscreen(ctx, w, h) {
   ctx.putImageData(img, 0, 0);
 }
 
+// Fast Laplacian variance check inside the detected face box to skip motion-blurred frames
+function faceSharpness(ctx, box, maxW, maxH) {
+  const x = Math.max(2, Math.floor(box.x));
+  const y = Math.max(2, Math.floor(box.y));
+  const w = Math.min(maxW - x - 2, Math.floor(box.width));
+  const h = Math.min(maxH - y - 2, Math.floor(box.height));
+  if (w < 24 || h < 24) return 999;
+  const d = ctx.getImageData(x, y, w, h).data;
+  const luma = (px, py) => {
+    const idx = (py * w + px) * 4;
+    return d[idx] * 0.3 + d[idx + 1] * 0.59 + d[idx + 2] * 0.11;
+  };
+  let sum = 0, sumSq = 0, n = 0;
+  for (let py = 2; py < h - 2; py += 4) {
+    for (let px = 2; px < w - 2; px += 4) {
+      const lap = 4 * luma(px, py) - luma(px - 2, py) - luma(px + 2, py) - luma(px, py - 2) - luma(px, py + 2);
+      sum += lap;
+      sumSq += lap * lap;
+      n++;
+    }
+  }
+  if (!n) return 999;
+  const mean = sum / n;
+  return sumSq / n - mean * mean;
+}
+
+function cropLiveThumb(srcCanvas, box) {
+  try {
+    const side = Math.max(box.width, box.height) * 1.45;
+    const sx = Math.max(0, Math.min(srcCanvas.width - side, box.x + box.width / 2 - side / 2));
+    const sy = Math.max(0, Math.min(srcCanvas.height - side, box.y + box.height / 2 - side / 2));
+    const tc = document.createElement('canvas');
+    tc.width = 180; tc.height = 180;
+    tc.getContext('2d').drawImage(
+      srcCanvas, sx, sy, Math.min(side, srcCanvas.width), Math.min(side, srcCanvas.height), 0, 0, 180, 180,
+    );
+    return tc.toDataURL('image/jpeg', 0.8);
+  } catch { return ''; }
+}
+
+let minSq2Buf = new Float32Array(0);
 function bestMatch(desc, liveGeo) {
   if (!refStudentIdx.length) return { s: null, d: 9, gap: 0 };
+  if (minSq2Buf.length !== students.length) minSq2Buf = new Float32Array(students.length);
   minSqBuf.fill(1e9);
+  minSq2Buf.fill(1e9);
   const total = refStudentIdx.length;
   for (let k = 0; k < total; k++) {
     const base = k * 128;
@@ -636,23 +698,29 @@ function bestMatch(desc, liveGeo) {
       sum += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
     }
     const si = refStudentIdx[k];
-    if (sum < minSqBuf[si]) minSqBuf[si] = sum;
+    if (sum < minSqBuf[si]) {
+      minSq2Buf[si] = minSqBuf[si];
+      minSqBuf[si] = sum;
+    } else if (sum < minSq2Buf[si]) {
+      minSq2Buf[si] = sum;
+    }
   }
 
-  // Top 2 using combined (128-d embedding + subtle 68-pt eye/face geometry score)
+  // Blend best + 2nd-best descriptor (more robust across angles) + subtle 68-pt eye/face geometry
   let bestIdx = -1, bestCombined = 9, bestRaw = 9, secondCombined = 9;
   for (let i = 0; i < minSqBuf.length; i++) {
     if (minSqBuf[i] >= 1e8) continue;
-    const rawDist = Math.sqrt(minSqBuf[i]);
-    // Only evaluate geometry on reasonable embedding candidates
-    const geoBonus = rawDist < 0.68 && liveGeo && students[i].g
-      ? geoDistance(liveGeo, students[i].g) * 0.12
+    const d1 = Math.sqrt(minSqBuf[i]);
+    const d2 = minSq2Buf[i] < 1e8 ? Math.sqrt(minSq2Buf[i]) : d1;
+    const blended = d1 * 0.78 + d2 * 0.22;
+    const geoBonus = d1 < 0.68 && liveGeo && students[i].g
+      ? geoDistance(liveGeo, students[i].g) * 0.11
       : 0;
-    const combined = rawDist + geoBonus;
+    const combined = blended + geoBonus;
     if (combined < bestCombined) {
       secondCombined = bestCombined;
       bestCombined = combined;
-      bestRaw = rawDist;
+      bestRaw = d1;
       bestIdx = i;
     } else if (combined < secondCombined) {
       secondCombined = combined;
@@ -718,18 +786,16 @@ function drawFaceOverlay(box, lm, scale, label, color) {
     const p = lm.positions;
     ctx.strokeStyle = 'rgba(255,255,255,0.68)';
     ctx.lineWidth = Math.max(1.5, c.width / 520);
-    tracePoints(ctx, p.slice(17, 22), scale, false); // left brow
-    tracePoints(ctx, p.slice(22, 27), scale, false); // right brow
-    tracePoints(ctx, p.slice(27, 36), scale, false); // nose
-    tracePoints(ctx, p.slice(48, 60), scale, true);  // outer mouth
+    tracePoints(ctx, p.slice(17, 22), scale, false);
+    tracePoints(ctx, p.slice(22, 27), scale, false);
+    tracePoints(ctx, p.slice(27, 36), scale, false);
+    tracePoints(ctx, p.slice(48, 60), scale, true);
 
-    // Highlight both eyes clearly in teal/emerald
     ctx.strokeStyle = color;
     ctx.lineWidth = Math.max(2, c.width / 400);
-    tracePoints(ctx, p.slice(36, 42), scale, true); // left eye
-    tracePoints(ctx, p.slice(42, 48), scale, true); // right eye
+    tracePoints(ctx, p.slice(36, 42), scale, true);
+    tracePoints(ctx, p.slice(42, 48), scale, true);
 
-    // Eye center focus dots
     const le = ptAvg(p.slice(36, 42));
     const re = ptAvg(p.slice(42, 48));
     ctx.fillStyle = color;
@@ -740,7 +806,6 @@ function drawFaceOverlay(box, lm, scale, label, color) {
     }
   }
 
-  // Four rounded corner brackets
   ctx.strokeStyle = color;
   ctx.lineWidth = Math.max(3, Math.round(c.width / 220));
   ctx.lineCap = 'round';
@@ -792,7 +857,7 @@ function scheduleScan(ms) {
 
 function shouldPauseInference() {
   if (!scanning || !cameraReady || !modelsReady || document.hidden) return true;
-  if ($('#studentModal').open || $('#detailModal').open || $('#passModal').open) return true;
+  if ($('#studentModal').open || $('#detailModal').open || $('#passModal').open || $('#bulkModal').open) return true;
   if (isMobileLayout()) {
     if (activeTab !== 'scan' || locked !== null) return true;
   } else if (deskMode !== 'home') {
@@ -801,151 +866,172 @@ function shouldPauseInference() {
   return false;
 }
 
+function getDetectorOptions(forceSsd = false) {
+  if (forceSsd || (cfg.highAcc && !cfg.lite)) {
+    return new faceapi.SsdMobilenetv1Options({ minConfidence: 0.36 });
+  }
+  return new faceapi.TinyFaceDetectorOptions({
+    inputSize: cfg.lite ? 224 : 320,
+    scoreThreshold: 0.34,
+  });
+}
+
+async function analyzeCurrentFrame(forceInstant = false) {
+  const v = $('#video');
+  if (v.readyState < 2 || !v.videoWidth) return 'not_ready';
+  const targetW = forceInstant ? 480 : (cfg.lite ? 256 : 360);
+  const scale = v.videoWidth / targetW;
+  const targetH = Math.round(v.videoHeight / scale);
+  if (scanCanvas.width !== targetW || scanCanvas.height !== targetH) {
+    scanCanvas.width = targetW;
+    scanCanvas.height = targetH;
+  }
+  scanCtx.drawImage(v, 0, 0, targetW, targetH);
+  autoEnhanceOffscreen(scanCtx, targetW, targetH);
+
+  const detOpts = getDetectorOptions(forceInstant);
+  const det = await faceapi
+    .detectSingleFace(scanCanvas, detOpts)
+    .withFaceLandmarks()
+    .withFaceDescriptor();
+
+  if (!det) {
+    emptyFrames++;
+    prevCenter = null;
+    prevDesc = null;
+    candidate = { code: null, n: 0 };
+    drawFaceOverlay(null);
+    if (!locked) {
+      setCamStatus('พร้อมสแกนใบหน้าและดวงตา', 'live');
+      $('#camHint').textContent = 'มองตรงที่กล้อง ให้เห็นดวงตาและใบหน้าชัดเจน';
+    }
+    return 'no_face';
+  }
+
+  emptyFrames = 0;
+  const sb = det.detection.box;
+  const fullBox = {
+    x: sb.x * scale, y: sb.y * scale, width: sb.width * scale, height: sb.height * scale,
+  };
+
+  if (sb.width < targetW * 0.11) {
+    prevCenter = null;
+    prevDesc = null;
+    drawFaceOverlay(fullBox, det.landmarks, scale, 'ขยับเข้ามาใกล้อีกนิด', 'hsl(36 90% 44%)');
+    $('#camHint').textContent = 'ขยับใบหน้าเข้ามาใกล้กล้องอีกนิด';
+    return 'too_far';
+  }
+
+  // Sharpness check (skip severely motion-blurred frames during auto-scan)
+  if (!forceInstant) {
+    const sharp = faceSharpness(scanCtx, sb, targetW, targetH);
+    if (sharp < 18) {
+      drawFaceOverlay(fullBox, det.landmarks, scale, 'นิ่งสักครู่…', 'hsl(36 90% 44%)');
+      $('#camHint').textContent = 'ถือกล้องหรือหยุดนิ่งสักครู่เพื่อให้ภาพชัด';
+      return 'blurry';
+    }
+  }
+
+  const analysis = analyzeFaceLandmarks(det.landmarks);
+  if (analysis && !analysis.eyesOpen) {
+    drawFaceOverlay(fullBox, det.landmarks, scale, 'ลืมตามองที่กล้อง', 'hsl(36 90% 44%)');
+    $('#camHint').textContent = 'กรุณาลืมตาและมองตรงที่กล้อง';
+    return 'eyes_closed';
+  }
+  if (analysis && !analysis.frontal && !forceInstant) {
+    drawFaceOverlay(fullBox, det.landmarks, scale, 'หันหน้าตรงที่กล้อง', 'hsl(36 90% 44%)');
+    $('#camHint').textContent = 'หันหน้าตรงเข้าหากล้องเพื่ออ่านรายละเอียดดวงตาและใบหน้า';
+    return 'off_angle';
+  }
+
+  // Smooth descriptor across consecutive steady frames
+  const cx = sb.x + sb.width / 2;
+  const cy = sb.y + sb.height / 2;
+  const raw = det.descriptor;
+  let query = raw;
+  if (!forceInstant && prevDesc && prevCenter && Math.hypot(cx - prevCenter.x, cy - prevCenter.y) < targetW * 0.16) {
+    for (let i = 0; i < 128; i++) smoothDesc[i] = raw[i] * 0.6 + prevDesc[i] * 0.4;
+    query = smoothDesc;
+  }
+  prevDesc = Float32Array.from(query);
+  prevCenter = { x: cx, y: cy };
+
+  // Save clean live face sample for 1-tap or auto adaptive learning
+  lastLiveFace = {
+    desc: Array.from(query, (x) => Math.round(x * 10000) / 10000),
+    geo: analysis?.geo || null,
+    photo: cropLiveThumb(scanCanvas, sb),
+    ts: Date.now(),
+  };
+
+  const m = bestMatch(query, analysis?.geo || null);
+  const thr = forceInstant ? Math.min(0.58, cfg.thr + 0.04) : cfg.thr;
+  const strong = m.s && m.d < 0.40;
+  const pass = m.s && m.d < thr && (m.d < thr - 0.05 || m.gap > 0.015 || forceInstant);
+
+  if (strong || pass) {
+    const conf = Math.round(Math.max(52, Math.min(99, (1 - m.d * 0.84) * 100)));
+    drawFaceOverlay(fullBox, det.landmarks, scale, `${m.s._short} · ${conf}%`, 'hsl(150 62% 32%)');
+    $('#camHint').textContent = `ตรวจพบดวงตาและใบหน้าตรงกับ ${m.s.name}`;
+
+    if (candidate.code === m.s.code) candidate.n++;
+    else candidate = { code: m.s.code, n: 1 };
+
+    const cool = forceInstant ? 0 : (cooldown.get(m.s.code) || 0);
+    const needed = (strong || forceInstant) ? 1 : 2;
+    if (candidate.n >= needed && !locked && Date.now() > cool) {
+      selectStudent(m.s, { method: 'สแกนใบหน้าและดวงตา', confidence: conf, liveDesc: lastLiveFace });
+      feedback(true);
+      return 'matched';
+    }
+    return 'confirming';
+  }
+
+  candidate = { code: null, n: 0 };
+  drawFaceOverlay(fullBox, det.landmarks, scale, 'ยังไม่พบในฐานข้อมูล', 'hsl(197 72% 40%)');
+  if (!locked) {
+    $('#camHint').textContent = forceInstant
+      ? 'ยังไม่ตรงกับข้อมูลที่มี — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" ได้'
+      : 'มองตรงในที่สว่าง หรือกด "สแกนทันที" / ค้นหาชื่อด้านล่าง';
+  }
+  return 'unknown';
+}
+
 async function runScanStep() {
   if (shouldPauseInference()) {
-    scheduleScan(300);
+    scheduleScan(280);
     return;
   }
-
-  const v = $('#video');
-  if (v.readyState < 2 || !v.videoWidth) {
-    scheduleScan(200);
-    return;
-  }
-
-  let nextDelay = cfg.lite ? 230 : 120;
+  let nextDelay = cfg.lite ? 240 : 140;
   try {
-    const targetW = cfg.lite ? 256 : 360;
-    const scale = v.videoWidth / targetW;
-    const targetH = Math.round(v.videoHeight / scale);
-    if (scanCanvas.width !== targetW || scanCanvas.height !== targetH) {
-      scanCanvas.width = targetW;
-      scanCanvas.height = targetH;
-    }
-    scanCtx.drawImage(v, 0, 0, targetW, targetH);
-    autoEnhanceOffscreen(scanCtx, targetW, targetH);
-
-    const detOpts = new faceapi.TinyFaceDetectorOptions({
-      inputSize: cfg.lite ? 224 : 320,
-      scoreThreshold: 0.35,
-    });
-
-    // Stage 1: Quick presence check when idle
-    if (!prevCenter) {
-      const quick = await faceapi.detectSingleFace(scanCanvas, detOpts);
-      if (!quick) {
-        emptyFrames++;
-        drawFaceOverlay(null);
-        candidate = { code: null, n: 0 };
-        prevDesc = null;
-        if (!locked) {
-          setCamStatus('พร้อมสแกนใบหน้าและดวงตา', 'live');
-          $('#camHint').textContent = 'มองตรงที่กล้อง ให้เห็นดวงตาและใบหน้าชัดเจน';
-        }
-        scheduleScan(emptyFrames > 14 ? 320 : 180);
-        return;
-      }
-      if (quick.box.width < targetW * 0.13) {
-        emptyFrames = 0;
-        const b = quick.box;
-        drawFaceOverlay(
-          { x: b.x * scale, y: b.y * scale, width: b.width * scale, height: b.height * scale },
-          null, scale, 'ขยับเข้ามาใกล้อีกนิด', 'hsl(36 90% 44%)',
-        );
-        $('#camHint').textContent = 'ขยับใบหน้าเข้ามาใกล้กล้องอีกนิด';
-        scheduleScan(160);
-        return;
-      }
-    }
-
-    // Stage 2: Full 68-point eye/facial landmarks + 128-d descriptor
-    const det = await faceapi
-      .detectSingleFace(scanCanvas, detOpts)
-      .withFaceLandmarks()
-      .withFaceDescriptor();
-
-    if (!det) {
-      emptyFrames++;
-      prevCenter = null;
-      prevDesc = null;
-      candidate = { code: null, n: 0 };
-      drawFaceOverlay(null);
-      scheduleScan(180);
-      return;
-    }
-
-    emptyFrames = 0;
-    const sb = det.detection.box;
-    const fullBox = {
-      x: sb.x * scale, y: sb.y * scale, width: sb.width * scale, height: sb.height * scale,
-    };
-
-    if (sb.width < targetW * 0.13) {
-      prevCenter = null;
-      prevDesc = null;
-      drawFaceOverlay(fullBox, det.landmarks, scale, 'ขยับเข้ามาใกล้อีกนิด', 'hsl(36 90% 44%)');
-      $('#camHint').textContent = 'ขยับใบหน้าเข้ามาใกล้กล้องอีกนิด';
-      scheduleScan(150);
-      return;
-    }
-
-    const analysis = analyzeFaceLandmarks(det.landmarks);
-    if (analysis && !analysis.eyesOpen) {
-      drawFaceOverlay(fullBox, det.landmarks, scale, 'ลืมตามองที่กล้อง', 'hsl(36 90% 44%)');
-      $('#camHint').textContent = 'กรุณาลืมตาและมองตรงที่กล้อง';
-      scheduleScan(140);
-      return;
-    }
-    if (analysis && !analysis.frontal) {
-      drawFaceOverlay(fullBox, det.landmarks, scale, 'หันหน้าตรงที่กล้อง', 'hsl(36 90% 44%)');
-      $('#camHint').textContent = 'หันหน้าตรงเข้าหากล้องเพื่ออ่านรายละเอียดดวงตาและใบหน้า';
-      scheduleScan(140);
-      return;
-    }
-
-    // Temporal descriptor smoothing while head stays steady
-    const cx = sb.x + sb.width / 2;
-    const cy = sb.y + sb.height / 2;
-    const raw = det.descriptor;
-    let query = raw;
-    if (prevDesc && prevCenter && Math.hypot(cx - prevCenter.x, cy - prevCenter.y) < targetW * 0.16) {
-      for (let i = 0; i < 128; i++) smoothDesc[i] = raw[i] * 0.62 + prevDesc[i] * 0.38;
-      query = smoothDesc;
-    }
-    prevDesc = Float32Array.from(query);
-    prevCenter = { x: cx, y: cy };
-
-    const m = bestMatch(query, analysis?.geo || null);
-    const strong = m.s && m.d < 0.38;
-    const pass = m.s && m.d < cfg.thr && (m.d < cfg.thr - 0.05 || m.gap > 0.018);
-
-    if (strong || pass) {
-      const conf = Math.round(Math.max(50, Math.min(99, (1 - m.d * 0.85) * 100)));
-      drawFaceOverlay(fullBox, det.landmarks, scale, `${m.s._short} · ${conf}%`, 'hsl(150 62% 32%)');
-      $('#camHint').textContent = `ตรวจพบดวงตาและใบหน้าตรงกับ ${m.s.name}`;
-
-      if (candidate.code === m.s.code) candidate.n++;
-      else candidate = { code: m.s.code, n: 1 };
-
-      const cool = cooldown.get(m.s.code) || 0;
-      const needed = strong ? 1 : 2;
-      if (candidate.n >= needed && !locked && Date.now() > cool) {
-        selectStudent(m.s, { method: 'สแกนใบหน้าและดวงตา', confidence: conf });
-        feedback(true);
-      }
-    } else {
-      candidate = { code: null, n: 0 };
-      drawFaceOverlay(fullBox, det.landmarks, scale, 'กำลังวิเคราะห์ใบหน้า…', 'hsl(197 72% 40%)');
-      if (!locked) {
-        $('#camHint').textContent = 'มองตรงในที่สว่าง หรือพิมพ์ค้นหาชื่อด้านล่าง';
-      }
-    }
+    const res = await analyzeCurrentFrame(false);
+    if (res === 'no_face') nextDelay = emptyFrames > 12 ? 320 : 190;
+    else if (res === 'confirming') nextDelay = 85;
   } catch (e) {
     console.warn(e);
-    nextDelay = 280;
+    nextDelay = 300;
   }
   scheduleScan(nextDelay);
 }
+
+// Instant Tap-to-Scan button
+$('#btnSnapScan').addEventListener('click', async () => {
+  if (!cameraReady || !modelsReady) {
+    toast('กล้องหรือโมเดลยังไม่พร้อมใช้งาน', 'bad');
+    return;
+  }
+  const btn = $('#btnSnapScan');
+  btn.disabled = true;
+  setCamStatus('กำลังสแกนความละเอียดสูง…', 'live');
+  try {
+    const res = await analyzeCurrentFrame(true);
+    if (res === 'no_face') toast('ไม่พบใบหน้าในกล้อง ลองขยับให้ใบหน้าอยู่ในกรอบ', 'bad');
+    else if (res === 'unknown') toast('ยังไม่ตรงกับฐานข้อมูล — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" ได้', '');
+  } finally {
+    btn.disabled = false;
+    if (cameraReady && !locked) setCamStatus('พร้อมสแกนใบหน้าและดวงตา', 'live');
+  }
+});
 
 /* ---------- Open (resting) state & beds ---------- */
 const getOpen = () => LS.get('nr_open', {});
@@ -1012,6 +1098,15 @@ function selectStudent(s, info) {
   if (s.chronic) alerts.push(`โรคประจำตัว: ${s.chronic}`);
   $('#allergyBanner').classList.toggle('hidden', !alerts.length);
   $('#allergyText').textContent = alerts.join(' · ');
+
+  // 1-tap live face learning when a fresh live camera face was just captured (< 12s)
+  const freshLive = lastLiveFace && (Date.now() - lastLiveFace.ts < 12000);
+  const learnBar = $('#learnFaceBar');
+  if (freshLive && (info.method !== 'สแกนใบหน้าและดวงตา' || (info.confidence || 0) < 75 || s.d.length < 4)) {
+    learnBar.classList.remove('hidden');
+  } else {
+    learnBar.classList.add('hidden');
+  }
 
   // Recent visits summary for this student
   const past = getRecords().filter((r) => r.code === s.code);
@@ -1168,6 +1263,39 @@ $('#temp').addEventListener('input', checkVitals);
 $('#bpSys').addEventListener('input', () => { checkVitals(); if ($('#bpSys').value.length >= 3) $('#bpDia').focus(); });
 $('#bpDia').addEventListener('input', checkVitals);
 
+function appendLiveFaceToStudent(s, sample, silent = false) {
+  if (!s || !sample?.desc) return false;
+  const custom = getCustomStudents();
+  const base = custom[s.code] || {
+    code: s.code, name: s.name, room: s.room, no: s.no || '',
+    advisor: s.advisor || '', allergy: s.allergy || '', chronic: s.chronic || '',
+    phone: s.phone || '', photo: s.photo || sample.photo || '',
+    d: (s.d || []).map((v) => [...v]), g: s.g ? [...s.g] : null, custom: true,
+  };
+  const descs = Array.isArray(base.d) ? base.d.map((v) => [...v]) : [];
+  // Keep up to 6 angles (keep first 3 studio photos + up to 3 latest live camera angles)
+  if (descs.length >= 6) descs.splice(3, 1);
+  descs.push(sample.desc);
+  base.d = descs;
+  if (!base.photo && sample.photo) base.photo = sample.photo;
+  if (!base.g && sample.geo) base.g = sample.geo;
+  custom[s.code] = base;
+  setCustomStudents(custom);
+  rebuildStudentIndex();
+  enqueue({ action: 'upsertStudent', ...base });
+  if (!silent) {
+    $('#learnFaceBar').classList.add('hidden');
+    toast(`จำมุมใบหน้าเพิ่มให้ ${s._short || s.name} แล้ว (รวม ${descs.length} มุม)`, 'ok');
+    feedback(true);
+  }
+  return true;
+}
+
+$('#btnLearnFace').addEventListener('click', () => {
+  if (!locked || !lastLiveFace) return;
+  appendLiveFaceToStudent(locked, lastLiveFace, false);
+});
+
 /* ---------- Save check-in & check-out ---------- */
 $('#recForm').addEventListener('submit', (e) => {
   e.preventDefault();
@@ -1182,6 +1310,11 @@ $('#recForm').addEventListener('submit', (e) => {
     toast('นักเรียนคนนี้กำลังนอนพักอยู่แล้ว', 'bad');
     feedback(false);
     return;
+  }
+
+  // Gentle auto-learning: if high-confidence live face was scanned and student has < 5 samples, remember real-room lighting angle
+  if (cfg.autoLearn && lockedInfo?.method === 'สแกนใบหน้าและดวงตา' && (lockedInfo.confidence || 0) >= 68 && lockedInfo.liveDesc && locked.d.length < 5) {
+    appendLiveFaceToStudent(locked, lockedInfo.liveDesc, true);
   }
 
   const now = new Date();
@@ -1974,10 +2107,36 @@ function renderAdminView() {
   renderAdminSystem();
 }
 
-/* ---- Admin Tab 1: Students CRUD ---- */
+/* ---- Admin Tab 1: Students CRUD + Grade Filters + Bulk CSV ---- */
+function studentGrade(room) {
+  const m = String(room || '').match(/^(ม\.\d+|ป\.\d+)/);
+  return m ? m[1] : 'อื่นๆ';
+}
+
+function renderAdminGradeFilters() {
+  const counts = new Map();
+  for (const s of students) {
+    const g = studentGrade(s.room);
+    counts.set(g, (counts.get(g) || 0) + 1);
+  }
+  const grades = [...counts.keys()].sort((a, b) => a.localeCompare(b, 'th'));
+  if (adminGradeFilter !== 'all' && !counts.has(adminGradeFilter)) adminGradeFilter = 'all';
+  const box = $('#adminGradeFilters');
+  box.innerHTML = [
+    `<button type="button" class="${adminGradeFilter === 'all' ? 'active' : ''}" data-gf="all">ทุกชั้น (${students.length})</button>`,
+    ...grades.map((g) => `<button type="button" class="${adminGradeFilter === g ? 'active' : ''}" data-gf="${esc(g)}">${esc(g)} (${counts.get(g)})</button>`),
+  ].join('');
+  $$('[data-gf]', box).forEach((b) => b.addEventListener('click', () => {
+    adminGradeFilter = b.dataset.gf;
+    renderAdminStudents();
+  }));
+}
+
 function renderAdminStudents() {
+  renderAdminGradeFilters();
   const q = $('#adminStudentSearch').value.trim().toLowerCase();
   const filtered = students.filter((s) => {
+    if (adminGradeFilter !== 'all' && studentGrade(s.room) !== adminGradeFilter) return false;
     if (adminStudentFilter === 'custom' && !s.custom) return false;
     if (adminStudentFilter === 'noface' && s.d.length > 0) return false;
     if (adminStudentFilter === 'allergy' && !s.allergy && !s.chronic) return false;
@@ -2029,6 +2188,76 @@ $$('#adminStudentFilters button').forEach((b) => {
   });
 });
 $('#btnAddStudent').addEventListener('click', () => openStudentModal(null));
+
+/* ---- Bulk CSV Import Modal (e.g. M.3 roster) ---- */
+const bulkDlg = $('#bulkModal');
+function parseBulkLines(text) {
+  const rows = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const sep = line.includes('\t') ? '\t' : ',';
+    const parts = line.split(sep).map((x) => x.replace(/^"|"$/g, '').trim());
+    if (parts.length < 3) continue;
+    const [code, name, room, no, advisor] = parts;
+    if (!code || !name || /รหัส|เลขประจำตัว/i.test(code)) continue;
+    rows.push({
+      code,
+      name,
+      room: normalizeRoom(room),
+      no: no && /^\d+$/.test(no) ? Number(no) : '',
+      advisor: advisor || '',
+    });
+  }
+  return rows;
+}
+function updateBulkPreview() {
+  const rows = parseBulkLines($('#bulkText').value);
+  $('#bulkPreview').textContent = rows.length ? `ตรวจพบรายชื่อพร้อมนำเข้า ${rows.length} คน` : '';
+}
+$('#btnBulkImport').addEventListener('click', () => {
+  $('#bulkText').value = '';
+  $('#bulkPreview').textContent = '';
+  bulkDlg.showModal();
+});
+$('#btnCloseBulk').addEventListener('click', () => bulkDlg.close());
+$('#btnCancelBulk').addEventListener('click', () => bulkDlg.close());
+$('#bulkText').addEventListener('input', updateBulkPreview);
+$('#bulkCsvFile').addEventListener('change', async (e) => {
+  const f = e.target.files?.[0];
+  e.target.value = '';
+  if (!f) return;
+  $('#bulkText').value = await f.text();
+  updateBulkPreview();
+});
+$('#bulkForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const rows = parseBulkLines($('#bulkText').value);
+  if (!rows.length) { toast('ไม่พบรายชื่อที่ถูกต้องตามรูปแบบ', 'bad'); return; }
+  const custom = getCustomStudents();
+  for (const r of rows) {
+    const prev = byCode.get(r.code) || {};
+    const rec = {
+      ...prev,
+      code: r.code,
+      name: r.name,
+      room: r.room,
+      no: r.no,
+      advisor: r.advisor || prev.advisor || '',
+      photo: prev.photo || '',
+      d: Array.isArray(prev.d) ? prev.d : [],
+      g: prev.g || null,
+      custom: true,
+    };
+    custom[r.code] = rec;
+    enqueue({ action: 'upsertStudent', ...rec });
+  }
+  setCustomStudents(custom);
+  rebuildStudentIndex();
+  bulkDlg.close();
+  renderAdminStudents();
+  toast(`นำเข้ารายชื่อนักเรียน ${rows.length} คนเรียบร้อย`, 'ok');
+});
 
 /* ---- Student Add/Edit + Live Face Enrollment Modal ---- */
 const stDlg = $('#studentModal');
@@ -2151,7 +2380,7 @@ async function extractFaceFromSource(sourceEl, srcW, srcH) {
   ctx.drawImage(sourceEl, 0, 0, c.width, c.height);
 
   const det = await faceapi
-    .detectSingleFace(c, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.3 }))
+    .detectSingleFace(c, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.35 }))
     .withFaceLandmarks()
     .withFaceDescriptor();
   if (!det) return null;
@@ -2407,6 +2636,8 @@ function renderAdminSystem() {
   $('#cfgUrl').value = cfg.url;
   $('#cfgThr').value = cfg.thr;
   $('#thrVal').textContent = Number(cfg.thr).toFixed(2);
+  $('#cfgHighAcc').checked = Boolean(cfg.highAcc);
+  $('#cfgAutoLearn').checked = Boolean(cfg.autoLearn);
   $('#cfgLandmarks').checked = Boolean(cfg.landmarks);
   $('#cfgSound').checked = Boolean(cfg.sound);
   $('#cfgLite').checked = Boolean(cfg.lite);
@@ -2418,6 +2649,8 @@ $('#cfgThr').addEventListener('input', () => {
   $('#thrVal').textContent = cfg.thr.toFixed(2);
   saveCfg();
 });
+$('#cfgHighAcc').addEventListener('change', () => { cfg.highAcc = $('#cfgHighAcc').checked; saveCfg(); });
+$('#cfgAutoLearn').addEventListener('change', () => { cfg.autoLearn = $('#cfgAutoLearn').checked; saveCfg(); });
 $('#cfgLandmarks').addEventListener('change', () => {
   cfg.landmarks = $('#cfgLandmarks').checked;
   $('#btnToggleLandmarks').classList.toggle('on', cfg.landmarks);

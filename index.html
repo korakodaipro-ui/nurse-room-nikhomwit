@@ -124,6 +124,7 @@
           </div>
         </div>
         <div id="camHint" class="cam-hint">มองตรงที่กล้อง ให้เห็นดวงตาและใบหน้าชัดเจน</div>
+        <button class="snap-scan-btn" id="btnSnapScan" type="button" title="จับภาพสแกนใบหน้าทันที"><svg class="ic"><use href="#i-scan"/></svg><span>สแกนทันที</span></button>
       </div>
 
       <div class="search" id="searchWrap">
@@ -233,8 +234,10 @@
           <div class="admin-toolbar">
             <span class="input-icon flex1"><svg class="ic"><use href="#i-search"/></svg>
               <input id="adminStudentSearch" type="search" placeholder="ค้นหานักเรียน ชื่อ รหัส หรือห้อง"></span>
+            <button class="btn" id="btnBulkImport" type="button"><svg class="ic"><use href="#i-upload"/></svg>นำเข้า CSV</button>
             <button class="btn primary" id="btnAddStudent" type="button"><svg class="ic"><use href="#i-plus"/></svg>เพิ่มนักเรียนใหม่</button>
           </div>
+          <div class="filter-pills" id="adminGradeFilters"></div>
           <div class="filter-pills" id="adminStudentFilters">
             <button type="button" class="active" data-sf="all">ทั้งหมด</button>
             <button type="button" data-sf="custom">ที่เพิ่ม/แก้ไข</button>
@@ -323,6 +326,8 @@
             <label class="field"><span class="field-label">ความยืดหยุ่นในการจำใบหน้า: <b id="thrVal">0.50</b></span>
               <input id="cfgThr" type="range" min="0.40" max="0.60" step="0.01"></label>
             <p class="muted sm">ค่าสูงขึ้น = สแกนติดง่ายขึ้นในที่แสงน้อย · ค่าต่ำลง = เข้มงวดมากขึ้น (ค่าแนะนำ 0.50)</p>
+            <label class="switch"><input type="checkbox" id="cfgHighAcc"><span class="switch-ui"></span>โหมดสแกนแม่นยำสูง (SSD MobileNet v1 · รองรับย้อนแสงและระยะไกล)</label>
+            <label class="switch"><input type="checkbox" id="cfgAutoLearn"><span class="switch-ui"></span>เรียนรู้มุมใบหน้าจริงอัตโนมัติ (จำแม่นขึ้นทุกครั้งที่ใช้งาน)</label>
             <label class="switch"><input type="checkbox" id="cfgLandmarks"><span class="switch-ui"></span>แสดงเส้นตรวจจับดวงตาและโครงใบหน้า 68 จุด</label>
             <label class="switch"><input type="checkbox" id="cfgSound"><span class="switch-ui"></span>เสียงและการสั่นเมื่อสแกนติด</label>
             <label class="switch"><input type="checkbox" id="cfgLite"><span class="switch-ui"></span>โหมดประหยัดพลังงาน (สำหรับมือถือรุ่นเก่า)</label>
@@ -367,6 +372,12 @@
           <div id="allergyBanner" class="allergy-banner hidden">
             <svg class="ic"><use href="#i-alert"/></svg>
             <div id="allergyText"></div>
+          </div>
+
+          <!-- ปุ่มจำใบหน้าจากกล้องจริงเพิ่ม 1 คลิก -->
+          <div id="learnFaceBar" class="learn-bar hidden">
+            <span><svg class="ic"><use href="#i-camera"/></svg>พบใบหน้าจากกล้องปัจจุบัน</span>
+            <button type="button" class="btn xs primary" id="btnLearnFace">จำมุมหน้านี้เพิ่ม</button>
           </div>
 
           <!-- ประวัติย่อของนักเรียนคนนี้ -->
@@ -550,6 +561,31 @@
       <button class="icon-btn" id="btnClosePass" type="button" aria-label="ปิด"><svg class="ic"><use href="#i-x"/></svg></button>
     </div>
     <div id="passBody" class="dlg-body"></div>
+  </div>
+</dialog>
+
+<!-- โมดัลนำเข้ารายชื่อนักเรียนเป็นชุด (CSV) -->
+<dialog id="bulkModal" aria-labelledby="bulkTitle">
+  <div class="dlg-box wide">
+    <div class="dlg-head">
+      <h2 id="bulkTitle">นำเข้ารายชื่อนักเรียนเป็นชุด (เช่น ม.3)</h2>
+      <button class="icon-btn" id="btnCloseBulk" type="button" aria-label="ปิด"><svg class="ic"><use href="#i-x"/></svg></button>
+    </div>
+    <form id="bulkForm" class="dlg-body">
+      <p class="muted sm">วางข้อมูลจาก Excel/CSV ทีละบรรทัด รูปแบบ: <b>รหัส, ชื่อ-สกุล, ชั้น/ห้อง, เลขที่, ครูที่ปรึกษา</b> (ตัวอย่าง: <code>16001, เด็กชายสมชาย ใจดี, ม.3/1, 1, ครูวิภา</code>)</p>
+      <div class="row-btns">
+        <label class="btn sm"><svg class="ic"><use href="#i-upload"/></svg>เลือกไฟล์ CSV<input id="bulkCsvFile" type="file" accept=".csv,text/csv,text/plain" class="hidden"></label>
+      </div>
+      <label class="field">
+        <span class="field-label">ข้อมูลรายชื่อนักเรียน</span>
+        <textarea id="bulkText" class="input" rows="8" placeholder="16001, เด็กชายสมชาย ใจดี, ม.3/1, 1, ครูวิภา&#10;16002, เด็กหญิงสุดา รักเรียน, ม.3/1, 2, ครูวิภา"></textarea>
+      </label>
+      <p id="bulkPreview" class="muted sm"></p>
+      <div class="dlg-foot">
+        <button class="btn" type="button" id="btnCancelBulk">ยกเลิก</button>
+        <button class="btn primary" type="submit"><svg class="ic"><use href="#i-save"/></svg>นำเข้ารายชื่อเข้าสู่ระบบ</button>
+      </div>
+    </form>
   </div>
 </dialog>
 

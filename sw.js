@@ -1,4 +1,4 @@
-const CACHE = 'nurse-room-v5';
+const CACHE = 'nurse-room-v7';
 const PRECACHE = [
   './',
   './index.html',
@@ -8,6 +8,8 @@ const PRECACHE = [
   './icons/icon.svg',
   './icons/icon-192.png',
   './lib/face-api.esm.js',
+  './models/ssd_mobilenetv1_model-weights_manifest.json',
+  './models/ssd_mobilenetv1_model.bin',
   './models/tiny_face_detector_model-weights_manifest.json',
   './models/tiny_face_detector_model.bin',
   './models/face_landmark_68_model-weights_manifest.json',
@@ -37,6 +39,7 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(request.url);
   if (url.hostname.includes('script.google.com') || url.hostname.includes('googleusercontent.com')) return;
 
+  // Heavy immutable assets (AI models, face-api lib, fonts): Cache-First for instant startup
   const isImmutable = url.pathname.includes('/models/')
     || url.pathname.includes('/lib/')
     || url.hostname.includes('fonts.gstatic.com');
@@ -53,14 +56,19 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
+  // App shell (HTML/CSS/JS) & encrypted DB: Network-First so updates apply immediately when online,
+  // with automatic cache fallback when offline.
   e.respondWith(
     caches.open(CACHE).then(async (cache) => {
-      const cached = await cache.match(request);
-      const net = fetch(request).then((res) => {
+      try {
+        const res = await fetch(request);
         if (res.ok) cache.put(request, res.clone());
         return res;
-      }).catch(() => cached);
-      return cached || net;
+      } catch {
+        const cached = await cache.match(request);
+        if (cached) return cached;
+        throw new Error('offline');
+      }
     }),
   );
 });
