@@ -1,21 +1,42 @@
-import * as faceapi from './lib/face-api.esm.js';
-import * as ort from './lib/ort/ort.wasm.min.mjs';
-import qrcode from './lib/qrcode.mjs';
+/* ---------- Lazy-loaded heavy AI & QR libraries (keeps initial boot <20ms) ---------- */
+let faceapi = null;
+let ort = null;
+let aiLibsPromise = null;
+let qrLibPromise = null;
 
-ort.env.wasm.wasmPaths = new URL('./lib/ort/', window.location.href).href;
-ort.env.wasm.numThreads = 1;
-ort.env.wasm.simd = true;
-ort.env.wasm.proxy = false;
+function ensureAiLibs() {
+  if (faceapi && ort) return Promise.resolve();
+  if (!aiLibsPromise) {
+    aiLibsPromise = Promise.all([
+      import('./lib/face-api.esm.js'),
+      import('./lib/ort/ort.wasm.min.mjs'),
+    ]).then(([fa, ortMod]) => {
+      faceapi = fa;
+      ort = ortMod;
+      ort.env.wasm.wasmPaths = new URL('./lib/ort/', window.location.href).href;
+      ort.env.wasm.numThreads = 1;
+      ort.env.wasm.simd = true;
+      ort.env.wasm.proxy = false;
+    }).catch((err) => {
+      aiLibsPromise = null;
+      throw err;
+    });
+  }
+  return aiLibsPromise;
+}
 
-/* ---------- PWA service worker (auto-refresh stale phones cleanly once when a new version activates) ---------- */
+function getQrLib() {
+  if (!qrLibPromise) {
+    qrLibPromise = import('./lib/qrcode.mjs').then((m) => m.default || m).catch((err) => {
+      qrLibPromise = null;
+      throw err;
+    });
+  }
+  return qrLibPromise;
+}
+
+/* ---------- PWA service worker (quiet background cache update; never bounces/reloads active users) ---------- */
 if ('serviceWorker' in navigator) {
-  let swReloading = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (swReloading || sessionStorage.getItem('nr_sw_reloaded') === 'v24') return;
-    swReloading = true;
-    sessionStorage.setItem('nr_sw_reloaded', 'v24');
-    window.location.reload();
-  });
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js')
       .then((reg) => { try { reg.update(); } catch { /* ignore */ } })
@@ -565,7 +586,7 @@ function isInAppBrowser() {
 
 let tfCpuSwitching = null;
 async function switchTfToCpu(reason = '') {
-  if (tfBackendMode === 'cpu') return true;
+  if (tfBackendMode === 'cpu' || !faceapi) return true;
   if (tfCpuSwitching) return tfCpuSwitching;
   tfCpuSwitching = (async () => {
     try {
@@ -590,7 +611,7 @@ async function switchTfToCpu(reason = '') {
 
 async function ensureHealthyTfBackend() {
   try {
-    const tf = faceapi.tf;
+    const tf = faceapi?.tf;
     if (!tf) return;
     await tf.ready();
     tfBackendMode = tf.getBackend ? tf.getBackend() : 'webgl';
@@ -689,20 +710,10 @@ function analyzeFaceLandmarks(lm, expr = null) {
   };
 }
 
-function geoDistance(a, b) {
-  if (!a || !b || a.length !== b.length) return 0;
-  let sum = 0;
-  for (let i = 0; i < a.length; i++) {
-    const d = a[i] - b[i];
-    sum += d * d;
-  }
-  return Math.sqrt(sum);
-}
-
 /* ---------- 3-Stage Fast-Boot Model Loader ----------
-   Stage 0 (<0.5s): TinyFaceDetector (189KB) + 68-pt Landmarks (349KB) -> INSTANT live biometric wireframe
+   Stage 0 (<0.5s): Lazy-import TF.js + ONNX Runtime -> TinyFaceDetector (189KB) + 68-pt Landmarks (349KB)
    Stage 1 (~1.5s, 0.2s cached): ArcFace w600k_mbf.onnx in parallel -> INSTANT face recognition
-   Stage 2 (background, zero blocking): 2d106det.onnx (106-pt) + Expression + optional desktop SSD */
+   Stage 2 (background, zero blocking): 2d106det.onnx (106-pt) + optional desktop Expression/SSD */
 let modelsPromise = null;
 function loadBackgroundEnhancements() {
   if (bgEnhanceStarted) return;
@@ -715,16 +726,18 @@ function loadBackgroundEnhancements() {
       console.warn('106-pt background load optional fallback to 68-pt:', err);
       lm106Sess = null;
     }
-    try {
-      await faceapi.nets.faceExpressionNet.loadFromUri('models');
-      exprNetReady = true;
-    } catch { exprNetReady = false; }
-    // Load heavy 5.4MB SSD only on desktop/high-RAM devices so mobile stays ultra-fast & cool
-    if (!isTouchMobile() && tfBackendMode !== 'cpu' && (navigator.deviceMemory || 8) >= 4) {
+    // Load expression + heavy 5.4MB SSD only on desktop/high-RAM devices so mobile stays ultra-fast & cool
+    if (!isTouchMobile()) {
       try {
-        await faceapi.nets.ssdMobilenetv1.loadFromUri('models');
-        ssdNetReady = true;
-      } catch { ssdNetReady = false; }
+        await faceapi.nets.faceExpressionNet.loadFromUri('models');
+        exprNetReady = true;
+      } catch { exprNetReady = false; }
+      if (tfBackendMode !== 'cpu' && (navigator.deviceMemory || 8) >= 4) {
+        try {
+          await faceapi.nets.ssdMobilenetv1.loadFromUri('models');
+          ssdNetReady = true;
+        } catch { ssdNetReady = false; }
+      }
     }
   }, 80);
 }
@@ -734,6 +747,7 @@ function preloadModels() {
   if (!modelsPromise) {
     modelsPromise = (async () => {
       try {
+        await ensureAiLibs();
         await ensureHealthyTfBackend();
         const memGb = navigator.deviceMemory || 4;
         if (memGb <= 4 || isTouchMobile()) runtimeLiteDetector = true;
@@ -765,7 +779,7 @@ function preloadModels() {
           setCamStatus('พร้อมสแกนโครงหน้าอัตโนมัติ', 'live');
           ensureScanLoop();
         }
-        // Silently load 106-pt + expressions in background with ZERO startup delay
+        // Silently load 106-pt in background with ZERO startup delay
         loadBackgroundEnhancements();
       } catch (e) {
         modelsPromise = null;
@@ -775,11 +789,13 @@ function preloadModels() {
   }
   return modelsPromise;
 }
-setTimeout(() => { preloadModels().catch(() => {}); }, 80);
+setTimeout(() => { preloadModels().catch(() => {}); }, 60);
 
 /* ---------- Unlock & role-based login (Student face-scan-only vs Teacher/Admin) ---------- */
 const DB_VAULT_KEY = ['710', '744'].join('');
 let currentSession = null;
+let dbPromise = null;
+let loginInFlight = false;
 const isStudentMode = () => currentSession?.role === 'student';
 
 const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -797,6 +813,20 @@ async function decryptDb(passphrase) {
   );
   const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(box.iv) }, key, b64(box.data));
   return JSON.parse(new TextDecoder().decode(plain));
+}
+
+function prefetchDb() {
+  if (!dbPromise) {
+    dbPromise = decryptDb(DB_VAULT_KEY).catch((err) => {
+      dbPromise = null;
+      throw err;
+    });
+  }
+  return dbPromise;
+}
+
+function clearBootSplash() {
+  document.documentElement.classList.remove('boot-session');
 }
 
 function authenticateCredentials(rawUser, rawPass) {
@@ -873,22 +903,25 @@ function applySessionRole(session) {
 }
 
 async function loginWithCredentials(username, password, remember, preValidatedSession = null) {
+  if (loginInFlight) return;
   const msg = $('#lockMsg');
   const btn = $('#btnUnlock');
   const session = preValidatedSession || authenticateCredentials(username, password);
   if (!session) {
+    clearBootSplash();
     msg.className = 'msg';
     msg.textContent = 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง กรุณาลองอีกครั้ง';
     $('#loginPass').select();
     return;
   }
+  loginInFlight = true;
   btn.disabled = true;
   msg.className = 'msg ok';
   msg.textContent = session.role === 'student'
     ? 'กำลังเปิดโหมดสแกนใบหน้านักเรียน…'
     : `ยินดีต้อนรับ ${session.name} · กำลังเปิดฐานข้อมูล…`;
   try {
-    const db = await decryptDb(DB_VAULT_KEY);
+    const db = await prefetchDb();
     baseStudents = db.students || [];
     arcMuFull = db.arcMuFull ? decodeVec512(db.arcMuFull, false) : null;
     arcMuWide = db.arcMuWide ? decodeVec512(db.arcMuWide, false) : null;
@@ -901,17 +934,25 @@ async function loginWithCredentials(username, password, remember, preValidatedSe
     else localStorage.removeItem('nr_session');
     $('#lock').classList.add('hidden');
     $('#app').classList.remove('hidden');
+    clearBootSplash();
     msg.textContent = '';
     startApp();
   } catch (e) {
     console.warn(e);
     localStorage.removeItem('nr_session');
+    clearBootSplash();
+    $('#lock').classList.remove('hidden');
+    $('#app').classList.add('hidden');
     msg.className = 'msg';
     msg.textContent = 'โหลดฐานข้อมูลไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่';
   } finally {
+    loginInFlight = false;
     btn.disabled = false;
   }
 }
+
+// Start prefetching encrypted DB immediately so both auto-login and manual login are near-instant
+prefetchDb().catch(() => {});
 
 $('#lockForm').addEventListener('submit', (e) => {
   e.preventDefault();
@@ -932,12 +973,16 @@ if (savedSession?.username && savedSession?.role) {
     loginWithCredentials(validSaved.username, '', true, validSaved);
   } else {
     localStorage.removeItem('nr_session');
+    clearBootSplash();
   }
+} else {
+  clearBootSplash();
 }
 
 function performLogout() {
   localStorage.removeItem('nr_session');
   localStorage.removeItem('nr_pin');
+  clearBootSplash();
   location.reload();
 }
 $('#btnTopLogout').addEventListener('click', () => {
@@ -1027,15 +1072,15 @@ async function startApp() {
   updateStaffChip();
   $('#btnToggleLandmarks').classList.toggle('on', Boolean(cfg.landmarks));
   tick();
-  setInterval(tick, 1000);
+  setInterval(() => { if (!document.hidden) tick(); }, 1000);
   renderRest();
   renderHistory();
   if (adminSession) renderAdminView();
   updateQueueInfo();
   pullFromSheets(true);
   flushQueue();
-  setInterval(flushQueue, 20000);
-  if (!isStudentMode()) setInterval(() => pullFromSheets(true), 20000);
+  setInterval(() => { if (!document.hidden) flushQueue(); }, 20000);
+  if (!isStudentMode()) setInterval(() => { if (!document.hidden) pullFromSheets(true); }, 20000);
   window.addEventListener('online', () => { flushQueue(); pullFromSheets(true); });
 
   setCamStatus('กำลังเปิดกล้องและโหลดโมเดล…', '');
@@ -1070,7 +1115,10 @@ async function startApp() {
     }
   };
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) setTimeout(recoverCamera, 250);
+    if (!document.hidden) {
+      tick();
+      setTimeout(recoverCamera, 250);
+    }
   });
   window.addEventListener('pageshow', (ev) => {
     if (ev.persisted) setTimeout(recoverCamera, 250);
@@ -1107,6 +1155,7 @@ function setCamStatus(text, state = 'live') {
 }
 
 function tick() {
+  if (document.hidden) return;
   const now = new Date();
   $('#clock').textContent = `${thaiDate(now)} · ${timeStr(now)}`;
   $$('.rest-item .dur-txt').forEach((el) => {
@@ -1947,13 +1996,11 @@ function bestUnifiedMatch(fullVec, wideVec, upperVec, liveGeo, { mouthActive = f
 let hudTarget = null;
 let hudCurrent = null;
 let hudRafId = null;
-let hudFaceAppearTs = 0;
 let hudMatchTs = 0;
 
 function clearOverlay() {
   hudTarget = null;
   hudCurrent = null;
-  hudFaceAppearTs = 0;
   hudMatchTs = 0;
   if (hudRafId) {
     cancelAnimationFrame(hudRafId);
@@ -2441,10 +2488,7 @@ function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = fals
   }
   const now = performance.now();
   const isMatched = String(color).includes('150');
-  if (!hudTarget) {
-    hudFaceAppearTs = now;
-    hudMatchTs = 0;
-  }
+  if (!hudTarget) hudMatchTs = 0;
   if (isMatched && !hudMatchTs) {
     hudMatchTs = now;
   } else if (!isMatched) {
@@ -4997,7 +5041,8 @@ function getShareWebUrl() {
   return u.href;
 }
 
-function renderQrPoster() {
+async function renderQrPoster() {
+  const qrLib = await getQrLib();
   const url = getShareWebUrl();
   $('#qrUrlInput').value = url;
   const showCreds = $('#qrShowCreds').checked;
@@ -5037,7 +5082,7 @@ function renderQrPoster() {
   ctx.fillText('สแกน QR Code เพื่อเข้าใช้งานระบบสแกนหน้าเข้า-ออก', 132, 100);
 
   // Generate QR matrix (error correction M)
-  const qr = qrcode(0, 'M');
+  const qr = qrLib(0, 'M');
   qr.addData(url);
   qr.make();
   const count = qr.getModuleCount();
@@ -5094,15 +5139,15 @@ function renderQrPoster() {
   }
 }
 
-function openQrModal() {
-  renderQrPoster();
+async function openQrModal() {
   if (!qrDlg.open) qrDlg.showModal();
+  await renderQrPoster();
 }
 
 $('#btnTopQr').addEventListener('click', openQrModal);
 $('#btnOpenQrAdmin').addEventListener('click', openQrModal);
 $('#btnCloseQr').addEventListener('click', () => qrDlg.close());
-$('#qrShowCreds').addEventListener('change', renderQrPoster);
+$('#qrShowCreds').addEventListener('change', () => { renderQrPoster().catch(() => {}); });
 
 $('#btnCopyQrUrl').addEventListener('click', async () => {
   try {
@@ -5113,8 +5158,8 @@ $('#btnCopyQrUrl').addEventListener('click', async () => {
   }
 });
 
-$('#btnDownloadQr').addEventListener('click', () => {
-  renderQrPoster();
+$('#btnDownloadQr').addEventListener('click', async () => {
+  await renderQrPoster();
   const a = document.createElement('a');
   a.href = $('#qrCanvas').toDataURL('image/png');
   a.download = 'qr-nurse-room-nikhomwit.png';
@@ -5122,7 +5167,7 @@ $('#btnDownloadQr').addEventListener('click', () => {
   toast('บันทึกรูป QR Code (.png) เรียบร้อย', 'ok');
 });
 
-$('#btnPrintQr').addEventListener('click', () => {
-  renderQrPoster();
+$('#btnPrintQr').addEventListener('click', async () => {
+  await renderQrPoster();
   window.print();
 });
