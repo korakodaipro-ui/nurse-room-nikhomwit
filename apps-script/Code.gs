@@ -1,43 +1,71 @@
 /**
- * ระบบบันทึกเข้า-ออกห้องพยาบาล (โรงเรียนนิคมวิทยา) — ตัวเชื่อม Google Sheets
+ * ระบบบันทึกเข้า-ออกห้องพยาบาล (โรงเรียนนิคมวิทยา) — ตัวเชื่อม Google Sheets v2
+ * รองรับ: บันทึกเข้า/ออก, แก้ไข/ลบรายการ, ดึงประวัติย้อนหลัง, ซิงก์นักเรียน/ใบหน้าจากระบบแอดมิน
  *
  * วิธีติดตั้ง (ทำครั้งเดียว):
- * 1. เปิด Google Sheet ที่จะใช้บันทึก → เมนู ส่วนขยาย (Extensions) → Apps Script
- * 2. ลบโค้ดเดิมทั้งหมด แล้ววางโค้ดไฟล์นี้ → กดบันทึก
- * 3. กด ทำให้ใช้งานได้ (Deploy) → การทำให้ใช้งานได้รายการใหม่ (New deployment)
+ * 1. เปิด Google Sheet ที่ต้องการใช้บันทึก -> เมนู ส่วนขยาย (Extensions) -> Apps Script
+ * 2. ลบโค้ดเดิมทั้งหมด แล้ววางโค้ดนี้ลงไป -> กดบันทึก
+ * 3. กด ทำให้ใช้งานได้ (Deploy) -> การทำให้ใช้งานได้รายการใหม่ (New deployment)
  *    - ประเภท: เว็บแอป (Web app)
  *    - เรียกใช้ในฐานะ (Execute as): ฉัน (Me)
  *    - ผู้ที่มีสิทธิ์เข้าถึง (Who has access): ทุกคน (Anyone)
- * 4. กดอนุญาตสิทธิ์ แล้วคัดลอก URL ที่ลงท้ายด้วย /exec ไปวางในหน้า "ตั้งค่า" ของเว็บห้องพยาบาล
- *
- * ถ้าแก้โค้ดภายหลัง ให้ Deploy → Manage deployments → แก้ไข (ดินสอ) → Version: New version
+ * 4. อนุญาตสิทธิ์ แล้วคัดลอก URL ที่ลงท้ายด้วย /exec ไปวางในแท็บ แอดมิน -> ระบบและ Google Sheets
  */
 
-var SHEET_NAME = 'บันทึกห้องพยาบาล';
-var HEADERS = [
+var LOG_SHEET = 'บันทึกห้องพยาบาล';
+var STUDENT_SHEET = 'นักเรียนเพิ่มเติม';
+var TZ = 'Asia/Bangkok';
+
+var LOG_HEADERS = [
   'รหัสรายการ', 'วันที่', 'เวลาเข้า', 'เวลาออก', 'ระยะเวลา (นาที)',
   'เลขประจำตัว', 'ชื่อ-สกุล', 'ชั้น', 'ประเภท', 'อาการ/สาเหตุ',
   'ยาที่ได้รับ', 'อุณหภูมิ (°C)', 'ความดัน (mmHg)', 'การส่งต่อ/แจ้ง',
-  'หมายเหตุ', 'วิธีระบุตัวตน', 'ความมั่นใจ (%)', 'ผู้บันทึก'
+  'หมายเหตุ', 'วิธีระบุตัวตน', 'ความมั่นใจ (%)', 'ผู้บันทึก',
+  'เตียง', 'สถานะตอนออก', 'ครูที่ปรึกษา'
 ];
-var TZ = 'Asia/Bangkok';
 
-function getSheet_() {
+var STUDENT_HEADERS = [
+  'เลขประจำตัว', 'ชื่อ-สกุล', 'ชั้น', 'เลขที่', 'ครูที่ปรึกษา',
+  'ประวัติแพ้ยา', 'โรคประจำตัว', 'เบอร์ติดต่อฉุกเฉิน',
+  'รูปย่อ', 'ข้อมูลใบหน้า', 'ข้อมูลสัดส่วนใบหน้า', 'อัปเดตล่าสุด'
+];
+
+function getLogSheet_() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sh = ss.getSheetByName(SHEET_NAME);
-  if (!sh) {
-    sh = ss.insertSheet(SHEET_NAME, 0);
-  }
+  var sh = ss.getSheetByName(LOG_SHEET);
+  if (!sh) sh = ss.insertSheet(LOG_SHEET, 0);
   if (sh.getLastRow() === 0) {
-    sh.appendRow(HEADERS);
-    sh.getRange(1, 1, 1, HEADERS.length)
-      .setFontWeight('bold').setBackground('#0f766e').setFontColor('#ffffff');
-    sh.setFrozenRows(1);
-    sh.getRange('B:B').setNumberFormat('@');
-    sh.getRange('C:D').setNumberFormat('@');
+    sh.appendRow(LOG_HEADERS);
+    styleHeader_(sh, LOG_HEADERS.length, '#0b5c55');
+    sh.getRange('B:D').setNumberFormat('@');
     sh.getRange('F:F').setNumberFormat('@');
+  } else if (sh.getLastColumn() < LOG_HEADERS.length) {
+    // อัปเกรดหัวคอลัมน์เพิ่มจากเวอร์ชันก่อนหน้าโดยไม่กระทบข้อมูลเดิม
+    sh.getRange(1, 1, 1, LOG_HEADERS.length).setValues([LOG_HEADERS]);
+    styleHeader_(sh, LOG_HEADERS.length, '#0b5c55');
   }
   return sh;
+}
+
+function getStudentSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName(STUDENT_SHEET);
+  if (!sh) sh = ss.insertSheet(STUDENT_SHEET);
+  if (sh.getLastRow() === 0) {
+    sh.appendRow(STUDENT_HEADERS);
+    styleHeader_(sh, STUDENT_HEADERS.length, '#1e3a5f');
+    sh.getRange('A:A').setNumberFormat('@');
+    sh.getRange('H:H').setNumberFormat('@');
+  }
+  return sh;
+}
+
+function styleHeader_(sh, cols, bg) {
+  sh.getRange(1, 1, 1, cols)
+    .setFontWeight('bold')
+    .setBackground(bg)
+    .setFontColor('#ffffff');
+  sh.setFrozenRows(1);
 }
 
 function json_(obj) {
@@ -46,22 +74,29 @@ function json_(obj) {
 }
 
 function doGet(e) {
-  var action = (e && e.parameter && e.parameter.action) || 'ping';
+  var p = (e && e.parameter) || {};
+  var action = p.action || 'ping';
   if (action === 'open') return json_({ ok: true, open: listOpen_() });
-  if (action === 'today') return json_({ ok: true, rows: listToday_() });
-  return json_({ ok: true, sheet: SpreadsheetApp.getActiveSpreadsheet().getName() });
+  if (action === 'today') return json_({ ok: true, rows: listHistory_(1, '') });
+  if (action === 'history') return json_({ ok: true, rows: listHistory_(Number(p.days || 14), p.date || '') });
+  if (action === 'students') return json_({ ok: true, students: listStudents_() });
+  return json_({ ok: true, version: 2, sheet: SpreadsheetApp.getActiveSpreadsheet().getName() });
 }
 
 function doPost(e) {
   var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
+  lock.waitLock(25000);
   try {
     var data = JSON.parse(e.postData.contents);
     var results = [];
     var items = data.batch || [data];
     items.forEach(function (it) {
       if (it.action === 'checkout') results.push(checkout_(it));
-      else results.push(add_(it));
+      else if (it.action === 'update') results.push(updateLog_(it));
+      else if (it.action === 'delete') results.push(deleteLog_(it));
+      else if (it.action === 'upsertStudent') results.push(upsertStudent_(it));
+      else if (it.action === 'deleteStudent') results.push(deleteStudent_(it));
+      else results.push(addLog_(it));
     });
     return json_({ ok: true, results: results });
   } catch (err) {
@@ -71,33 +106,39 @@ function doPost(e) {
   }
 }
 
-function findRow_(sh, id) {
+function findRowByCol1_(sh, key) {
   var last = sh.getLastRow();
   if (last < 2) return -1;
-  var ids = sh.getRange(2, 1, last - 1, 1).getValues();
-  for (var i = ids.length - 1; i >= 0; i--) {
-    if (String(ids[i][0]) === String(id)) return i + 2;
+  var vals = sh.getRange(2, 1, last - 1, 1).getDisplayValues();
+  for (var i = vals.length - 1; i >= 0; i--) {
+    if (String(vals[i][0]) === String(key)) return i + 2;
   }
   return -1;
 }
 
-function add_(r) {
-  var sh = getSheet_();
-  if (findRow_(sh, r.id) > 0) return { id: r.id, status: 'duplicate' };
-  sh.appendRow([
-    r.id, r.date, r.timeIn, r.timeOut || '', r.duration || '',
+function rowFromLog_(r) {
+  return [
+    r.id, r.date, r.timeIn, r.timeOut || '', r.duration === '' || r.duration == null ? '' : r.duration,
     r.code, r.name, r.room, r.type, r.symptom || '',
     r.medicine || '', r.temp || '', r.bp || '', r.referral || '',
-    r.note || '', r.method || '', r.confidence || '', r.staff || ''
-  ]);
+    r.note || '', r.method || '', r.confidence || '', r.staff || '',
+    r.bed || '', r.exitStatus || '', r.advisor || ''
+  ];
+}
+
+function addLog_(r) {
+  var sh = getLogSheet_();
+  if (findRowByCol1_(sh, r.id) > 0) return { id: r.id, status: 'duplicate' };
+  sh.appendRow(rowFromLog_(r));
   return { id: r.id, status: 'added' };
 }
 
 function checkout_(r) {
-  var sh = getSheet_();
-  var row = findRow_(sh, r.id);
+  var sh = getLogSheet_();
+  var row = findRowByCol1_(sh, r.id);
   if (row < 0) return { id: r.id, status: 'not_found' };
-  sh.getRange(row, 4, 1, 2).setValues([[r.timeOut, r.duration]]);
+  sh.getRange(row, 4, 1, 2).setValues([[r.timeOut || '', r.duration === '' || r.duration == null ? '' : r.duration]]);
+  if (r.exitStatus) sh.getRange(row, 20).setValue(r.exitStatus);
   if (r.note) {
     var cell = sh.getRange(row, 15);
     var old = cell.getValue();
@@ -106,28 +147,98 @@ function checkout_(r) {
   return { id: r.id, status: 'checked_out' };
 }
 
+function updateLog_(r) {
+  var sh = getLogSheet_();
+  var row = findRowByCol1_(sh, r.id);
+  if (row < 0) return addLog_(r);
+  sh.getRange(row, 1, 1, LOG_HEADERS.length).setValues([rowFromLog_(r)]);
+  return { id: r.id, status: 'updated' };
+}
+
+function deleteLog_(r) {
+  var sh = getLogSheet_();
+  var row = findRowByCol1_(sh, r.id);
+  if (row < 0) return { id: r.id, status: 'not_found' };
+  sh.deleteRow(row);
+  return { id: r.id, status: 'deleted' };
+}
+
 function listOpen_() {
-  var sh = getSheet_();
+  var sh = getLogSheet_();
   var last = sh.getLastRow();
   if (last < 2) return [];
   var today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
-  var vals = sh.getRange(2, 1, last - 1, HEADERS.length).getDisplayValues();
+  var vals = sh.getRange(2, 1, last - 1, LOG_HEADERS.length).getDisplayValues();
   return vals.filter(function (v) {
     return v[1] === today && String(v[8]).indexOf('นอนพัก') >= 0 && !v[3];
   }).map(function (v) {
-    return { id: v[0], date: v[1], timeIn: v[2], code: v[5], name: v[6], room: v[7], type: v[8], symptom: v[9] };
+    return {
+      id: v[0], date: v[1], timeIn: v[2], code: v[5], name: v[6],
+      room: v[7], type: v[8], symptom: v[9], bed: v[18] || '', advisor: v[20] || ''
+    };
   });
 }
 
-function listToday_() {
-  var sh = getSheet_();
+function listHistory_(days, exactDate) {
+  var sh = getLogSheet_();
   var last = sh.getLastRow();
   if (last < 2) return [];
-  var today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
-  var vals = sh.getRange(2, 1, last - 1, HEADERS.length).getDisplayValues();
-  return vals.filter(function (v) { return v[1] === today; }).map(function (v) {
-    var o = {};
-    HEADERS.forEach(function (h, i) { o[h] = v[i]; });
-    return o;
+  var cutoff = '';
+  if (!exactDate) {
+    var d = new Date();
+    d.setDate(d.getDate() - Math.max(0, (days || 14) - 1));
+    cutoff = Utilities.formatDate(d, TZ, 'yyyy-MM-dd');
+  }
+  var vals = sh.getRange(2, 1, last - 1, LOG_HEADERS.length).getDisplayValues();
+  return vals.filter(function (v) {
+    if (!v[0]) return false;
+    if (exactDate) return v[1] === exactDate;
+    return v[1] >= cutoff;
+  }).map(function (v) {
+    return {
+      id: v[0], date: v[1], timeIn: v[2], timeOut: v[3], duration: v[4] === '' ? '' : Number(v[4]),
+      code: v[5], name: v[6], room: v[7], type: v[8], symptom: v[9],
+      medicine: v[10], temp: v[11], bp: v[12], referral: v[13], note: v[14],
+      method: v[15], confidence: v[16], staff: v[17],
+      bed: v[18] || '', exitStatus: v[19] || '', advisor: v[20] || ''
+    };
+  });
+}
+
+function upsertStudent_(s) {
+  var sh = getStudentSheet_();
+  var rowVals = [
+    s.code, s.name, s.room || '', s.no || '', s.advisor || '',
+    s.allergy || '', s.chronic || '', s.phone || '',
+    s.photo || '', JSON.stringify(s.d || []), JSON.stringify(s.g || null),
+    Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm')
+  ];
+  var row = findRowByCol1_(sh, s.code);
+  if (row > 0) sh.getRange(row, 1, 1, STUDENT_HEADERS.length).setValues([rowVals]);
+  else sh.appendRow(rowVals);
+  return { id: s.code, status: row > 0 ? 'student_updated' : 'student_added' };
+}
+
+function deleteStudent_(s) {
+  var sh = getStudentSheet_();
+  var row = findRowByCol1_(sh, s.code);
+  if (row < 0) return { id: s.code, status: 'not_found' };
+  sh.deleteRow(row);
+  return { id: s.code, status: 'student_deleted' };
+}
+
+function listStudents_() {
+  var sh = getStudentSheet_();
+  var last = sh.getLastRow();
+  if (last < 2) return [];
+  var vals = sh.getRange(2, 1, last - 1, STUDENT_HEADERS.length).getDisplayValues();
+  return vals.filter(function (v) { return !!v[0]; }).map(function (v) {
+    var d = [], g = null;
+    try { d = JSON.parse(v[9] || '[]'); } catch (e) {}
+    try { g = JSON.parse(v[10] || 'null'); } catch (e) {}
+    return {
+      code: v[0], name: v[1], room: v[2], no: v[3], advisor: v[4],
+      allergy: v[5], chronic: v[6], phone: v[7], photo: v[8], d: d, g: g, custom: true
+    };
   });
 }

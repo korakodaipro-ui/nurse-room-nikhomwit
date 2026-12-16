@@ -1,4 +1,4 @@
-const CACHE = 'nurse-room-v3';
+const CACHE = 'nurse-room-v5';
 const PRECACHE = [
   './',
   './index.html',
@@ -10,8 +10,8 @@ const PRECACHE = [
   './lib/face-api.esm.js',
   './models/tiny_face_detector_model-weights_manifest.json',
   './models/tiny_face_detector_model.bin',
-  './models/face_landmark_68_tiny_model-weights_manifest.json',
-  './models/face_landmark_68_tiny_model.bin',
+  './models/face_landmark_68_model-weights_manifest.json',
+  './models/face_landmark_68_model.bin',
   './models/face_recognition_model-weights_manifest.json',
   './models/face_recognition_model.bin',
   './data/students.enc.json',
@@ -35,10 +35,8 @@ self.addEventListener('fetch', (e) => {
   const { request } = e;
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
-  // Never cache Google Apps Script calls
   if (url.hostname.includes('script.google.com') || url.hostname.includes('googleusercontent.com')) return;
 
-  // Heavy immutable assets (models, lib, fonts): cache-first for instant startup
   const isImmutable = url.pathname.includes('/models/')
     || url.pathname.includes('/lib/')
     || url.hostname.includes('fonts.gstatic.com');
@@ -55,7 +53,6 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // App shell & encrypted DB: stale-while-revalidate so updates apply automatically while working offline
   e.respondWith(
     caches.open(CACHE).then(async (cache) => {
       const cached = await cache.match(request);
