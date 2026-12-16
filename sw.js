@@ -1,4 +1,4 @@
-const CACHE = 'nurse-room-v7';
+const CACHE = 'nurse-room-v8';
 const PRECACHE = [
   './',
   './index.html',
@@ -14,6 +14,8 @@ const PRECACHE = [
   './models/tiny_face_detector_model.bin',
   './models/face_landmark_68_model-weights_manifest.json',
   './models/face_landmark_68_model.bin',
+  './models/face_expression_model-weights_manifest.json',
+  './models/face_expression_model.bin',
   './models/face_recognition_model-weights_manifest.json',
   './models/face_recognition_model.bin',
   './data/students.enc.json',

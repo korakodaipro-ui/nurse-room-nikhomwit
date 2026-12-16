@@ -186,6 +186,8 @@ let students = [];
 let byCode = new Map();
 let refData = new Float32Array(0);
 let refStudentIdx = new Int32Array(0);
+let upperRefData = new Float32Array(0);
+let upperRefStudentIdx = new Int32Array(0);
 let minSqBuf = new Float32Array(0);
 
 function getCustomStudents() { return LS.get('nr_custom_students', {}); }
@@ -212,6 +214,7 @@ function rebuildStudentIndex() {
       chronic: s.chronic || '',
       phone: s.phone || '',
       d: Array.isArray(s.d) ? s.d : [],
+      u: Array.isArray(s.u) ? s.u : [],
       g: Array.isArray(s.g) ? s.g : null,
       custom: false,
     });
@@ -234,6 +237,7 @@ function rebuildStudentIndex() {
       phone: ov.phone ?? prev.phone ?? '',
       photo: ov.photo || prev.photo || '',
       d: Array.isArray(ov.d) ? ov.d : (prev.d || []),
+      u: Array.isArray(ov.u) ? ov.u : (prev.u || []),
       g: ov.g !== undefined ? ov.g : (prev.g || null),
       custom: true,
       base: Boolean(prev.code),
@@ -248,18 +252,23 @@ function rebuildStudentIndex() {
 
   byCode = new Map();
   let totalVecs = 0;
+  let totalUpper = 0;
   for (let i = 0; i < students.length; i++) {
     const s = students[i];
     s._short = String(s.name || '').replace(/^(นาย|นางสาว|นาง|เด็กชาย|เด็กหญิง)/, '').trim();
     s._q = `${s.code} ${s.name} ${s.room} ${s.room.replace(/^ม\./, '')} ${s.advisor}`.toLowerCase();
     byCode.set(s.code, s);
     totalVecs += s.d.length;
+    totalUpper += s.u.length;
   }
 
   refData = new Float32Array(totalVecs * 128);
   refStudentIdx = new Int32Array(totalVecs);
+  upperRefData = new Float32Array(totalUpper * 128);
+  upperRefStudentIdx = new Int32Array(totalUpper);
   minSqBuf = new Float32Array(students.length);
-  let k = 0;
+
+  let k = 0, uk = 0;
   for (let i = 0; i < students.length; i++) {
     for (const vec of students[i].d) {
       if (vec && vec.length === 128) {
@@ -268,8 +277,16 @@ function rebuildStudentIndex() {
         k++;
       }
     }
+    for (const vec of students[i].u) {
+      if (vec && vec.length === 128) {
+        upperRefData.set(vec, uk * 128);
+        upperRefStudentIdx[uk] = i;
+        uk++;
+      }
+    }
   }
   refStudentIdx = refStudentIdx.subarray(0, k);
+  upperRefStudentIdx = upperRefStudentIdx.subarray(0, uk);
 }
 
 /* ---------- App runtime state ---------- */
@@ -295,9 +312,10 @@ let histDate = '';
 let histFilter = 'all';
 let adminStudentFilter = 'all';
 let adminGradeFilter = 'all';
-let lastLiveFace = null; // { desc, geo, photo, ts }
+let lastLiveFace = null; // { desc, upperDesc, geo, photo, ts }
+let injuryMode = false;
 
-/* ---------- 68-point Eye & Facial Geometry Analysis ---------- */
+/* ---------- 68-point Rigid Upper-Face Geometry + Expression / Mouth / Tilt Analysis ---------- */
 function ptDist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
 function ptAvg(pts) {
   let x = 0, y = 0;
@@ -305,7 +323,7 @@ function ptAvg(pts) {
   return { x: x / pts.length, y: y / pts.length };
 }
 
-function analyzeFaceLandmarks(lm) {
+function analyzeFaceLandmarks(lm, expr = null) {
   const p = lm?.positions;
   if (!p || p.length < 68) return null;
 
@@ -319,40 +337,51 @@ function analyzeFaceLandmarks(lm) {
   const rEyeW = ptDist(p[42], p[45]);
   const lEyeH = (ptDist(p[37], p[41]) + ptDist(p[38], p[40])) / 2;
   const rEyeH = (ptDist(p[43], p[47]) + ptDist(p[44], p[46])) / 2;
-  const earL = lEyeW > 0 ? lEyeH / lEyeW : 0;
-  const earR = rEyeW > 0 ? rEyeH / rEyeW : 0;
-  const ear = (earL + earR) / 2;
+  const ear = ((lEyeW > 0 ? lEyeH / lEyeW : 0) + (rEyeW > 0 ? rEyeH / rEyeW : 0)) / 2;
+
+  // Mouth Aspect Ratio (MAR): detects talking, smiling wide, open mouth in pain
+  const mouthW = ptDist(p[48], p[54]);
+  const mouthInnerH = (ptDist(p[61], p[67]) + ptDist(p[62], p[66]) + ptDist(p[63], p[65])) / 3;
+  const mar = mouthW > 0 ? mouthInnerH / mouthW : 0;
 
   const noseTip = p[30];
   const dLeft = ptDist(noseTip, lEye);
   const dRight = ptDist(noseTip, rEye);
-  const yawRatio = dRight > 0 ? dLeft / dRight : 1; // 1.0 = perfectly frontal
-  const rollDeg = Math.abs(Math.atan2(rEye.y - lEye.y, rEye.x - lEye.x) * (180 / Math.PI));
+  const yawRatio = dRight > 0 ? dLeft / dRight : 1;
+  const rollRad = Math.atan2(rEye.y - lEye.y, rEye.x - lEye.x);
+  const rollDeg = rollRad * (180 / Math.PI);
 
-  const lBrow = ptAvg(p.slice(17, 22));
-  const rBrow = ptAvg(p.slice(22, 27));
-  const noseW = ptDist(p[31], p[35]);
-  const mouthW = ptDist(p[48], p[54]);
-  const mouthMid = ptAvg([p[48], p[54], p[51], p[57]]);
-  const jawW = ptDist(p[3], p[13]);
-
+  // 6 rigid upper-face cranial ratios (immune to smiling, mouth motion, pain grimace, masks, jaw bandages)
   const geo = [
     ((lEyeW + rEyeW) / 2) / iod,
-    ((lEyeH + rEyeH) / 2) / iod,
-    ((ptDist(lBrow, lEye) + ptDist(rBrow, rEye)) / 2) / iod,
-    ptDist(eyeMid, noseTip) / iod,
-    noseW / iod,
-    mouthW / iod,
-    ptDist(eyeMid, mouthMid) / iod,
-    jawW / iod,
+    ptDist(p[39], p[42]) / iod,
+    ptDist(p[36], p[45]) / iod,
+    ptDist(eyeMid, p[29]) / iod,
+    ptDist(p[17], p[26]) / iod,
+    ptDist(p[0], p[16]) / iod,
   ].map((v) => Math.round(v * 1000) / 1000);
+
+  const smiling = Boolean(expr && expr.happy >= 0.42);
+  const painOrDiscomfort = Boolean(expr && ((expr.sad || 0) + (expr.fearful || 0) + (expr.disgusted || 0) + (expr.angry || 0) >= 0.38));
+  const mouthMoving = mar >= 0.22;
+  const squinting = ear >= 0.08 && ear < 0.15;
+  const fullyBlinking = ear < 0.08;
+  const tilted = Math.abs(rollDeg) >= 11 && Math.abs(rollDeg) <= 48;
 
   return {
     ear,
-    eyesOpen: ear >= 0.13,
-    frontal: yawRatio >= 0.54 && yawRatio <= 1.85 && rollDeg <= 26,
-    yawRatio,
+    mar,
+    eyeMid,
+    rollRad,
     rollDeg,
+    yawRatio,
+    tilted,
+    smiling,
+    painOrDiscomfort,
+    mouthMoving,
+    squinting,
+    fullyBlinking,
+    frontal: yawRatio >= 0.48 && yawRatio <= 2.08 && Math.abs(rollDeg) <= 48,
     geo,
   };
 }
@@ -367,7 +396,7 @@ function geoDistance(a, b) {
   return Math.sqrt(sum);
 }
 
-/* ---------- Preload SSD MobileNet v1 + Tiny + 68-pt Landmark + Recognition ---------- */
+/* ---------- Preload SSD + Tiny + 68-pt Landmark + Expression + Recognition ---------- */
 let modelsPromise = null;
 function preloadModels() {
   if (!modelsPromise) {
@@ -375,6 +404,7 @@ function preloadModels() {
       faceapi.nets.ssdMobilenetv1.loadFromUri('models'),
       faceapi.nets.tinyFaceDetector.loadFromUri('models'),
       faceapi.nets.faceLandmark68Net.loadFromUri('models'),
+      faceapi.nets.faceExpressionNet.loadFromUri('models'),
       faceapi.nets.faceRecognitionNet.loadFromUri('models'),
     ]).then(() => {
       modelsReady = true;
@@ -583,6 +613,31 @@ $('#btnFlip').addEventListener('click', async () => {
   try { await startCamera(); } catch { toast('ไม่สามารถสลับกล้องบนอุปกรณ์นี้ได้', 'bad'); }
 });
 
+function setFaceStatePill(text = '', warn = false) {
+  const pill = $('#faceStatePill');
+  if (!text) {
+    pill.classList.add('hidden');
+    pill.textContent = '';
+    return;
+  }
+  pill.textContent = text;
+  pill.className = `face-state${warn ? ' warn' : ''}`;
+}
+
+$('#btnInjuryMode').addEventListener('click', () => {
+  injuryMode = !injuryMode;
+  $('#btnInjuryMode').classList.toggle('injury-on', injuryMode);
+  prevDesc = null;
+  candidate = { code: null, n: 0 };
+  if (injuryMode) {
+    setFaceStatePill('โหมดผู้ป่วยบาดเจ็บ / ใส่แมสก์ (โฟกัสช่วงตาและบนใบหน้า)', true);
+    toast('เปิดโหมดผู้ป่วยบาดเจ็บ / ใส่แมสก์ — ใช้โครงช่วงบนและดวงตาระบุตัวตน', 'ok');
+  } else {
+    setFaceStatePill('');
+    toast('กลับสู่โหมดสแกนอัตโนมัติปกติ', '');
+  }
+});
+
 $('#btnToggleLandmarks').addEventListener('click', () => {
   cfg.landmarks = !cfg.landmarks;
   saveCfg();
@@ -624,7 +679,6 @@ function autoEnhanceOffscreen(ctx, w, h) {
   const avgL = sumL / cnt;
   const avgR = sumR / cnt, avgG = sumG / cnt, avgB = sumB / cnt;
   const avgRGB = (avgR + avgG + avgB) / 3 || 1;
-  // Soft white-balance correction (35% strength so skin tones stay natural)
   const wbR = 1 + (Math.min(1.25, Math.max(0.8, avgRGB / (avgR || 1))) - 1) * 0.35;
   const wbG = 1 + (Math.min(1.25, Math.max(0.8, avgRGB / (avgG || 1))) - 1) * 0.35;
   const wbB = 1 + (Math.min(1.25, Math.max(0.8, avgRGB / (avgB || 1))) - 1) * 0.35;
@@ -666,6 +720,71 @@ function faceSharpness(ctx, box, maxW, maxH) {
   return sumSq / n - mean * mean;
 }
 
+// Detect surgical mask / gauze / bandage covering the lower face by comparing forehead vs mouth-chin chromaticity
+function detectLowerFaceOcclusion(ctx, lm, box, maxW, maxH) {
+  try {
+    const p = lm.positions;
+    const sampleRegion = (cx, cy, rw, rh) => {
+      const x = Math.max(0, Math.min(maxW - 4, Math.floor(cx - rw / 2)));
+      const y = Math.max(0, Math.min(maxH - 4, Math.floor(cy - rh / 2)));
+      const w = Math.max(4, Math.min(maxW - x, Math.floor(rw)));
+      const h = Math.max(4, Math.min(maxH - y, Math.floor(rh)));
+      const d = ctx.getImageData(x, y, w, h).data;
+      let r = 0, g = 0, b = 0, n = 0;
+      for (let i = 0; i < d.length; i += 8) { r += d[i]; g += d[i + 1]; b += d[i + 2]; n++; }
+      return n ? [r / n, g / n, b / n] : [128, 128, 128];
+    };
+    const browMid = ptAvg(p.slice(19, 25));
+    const eyeMid = ptAvg(p.slice(36, 48));
+    const foreheadY = browMid.y - (eyeMid.y - browMid.y) * 0.65;
+    const mouthMid = ptAvg([p[48], p[54], p[51], p[57]]);
+    const upper = sampleRegion(browMid.x, foreheadY, box.width * 0.34, box.height * 0.14);
+    const lower = sampleRegion(mouthMid.x, mouthMid.y, box.width * 0.42, box.height * 0.22);
+    // Warm skin has R > B clearly; masks/gauze/black masks shift color strongly away from upper skin
+    const upperWarmth = upper[0] - upper[2];
+    const lowerWarmth = lower[0] - lower[2];
+    const colorDelta = Math.hypot(upper[0] - lower[0], upper[1] - lower[1], upper[2] - lower[2]);
+    return (upperWarmth > 14 && lowerWarmth < 4 && colorDelta > 36) || colorDelta > 68;
+  } catch { return false; }
+}
+
+// Neutralize lower face below nose tip to match enrolled upper-face/mask vectors cleanly
+const upperCanvas = document.createElement('canvas');
+const upperCtx = upperCanvas.getContext('2d', { willReadFrequently: true });
+async function extractUpperFaceDescriptor(srcCanvas, lm, box) {
+  upperCanvas.width = srcCanvas.width;
+  upperCanvas.height = srcCanvas.height;
+  upperCtx.drawImage(srcCanvas, 0, 0);
+  const p = lm.positions;
+  const maskY = Math.round(p[30].y - (p[30].y - p[29].y) * 0.2);
+  const maskX = Math.max(0, Math.round(box.x - box.width * 0.08));
+  const maskW = Math.min(upperCanvas.width - maskX, Math.round(box.width * 1.16));
+  const maskH = Math.min(upperCanvas.height - maskY, Math.round(box.y + box.height - maskY + box.height * 0.14));
+  upperCtx.fillStyle = '#dce7ee';
+  upperCtx.fillRect(maskX, maskY, maskW, maskH);
+  const det = await faceapi
+    .detectSingleFace(upperCanvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.2 }))
+    .withFaceLandmarks()
+    .withFaceDescriptor();
+  return det ? det.descriptor : null;
+}
+
+// Rotate tilted head upright around eye midpoint so dizzy/injured students leaning sideways still match accurately
+const deskewCanvas = document.createElement('canvas');
+const deskewCtx = deskewCanvas.getContext('2d', { willReadFrequently: true });
+function createDeskewedCanvas(srcCanvas, eyeMid, rollRad) {
+  deskewCanvas.width = srcCanvas.width;
+  deskewCanvas.height = srcCanvas.height;
+  deskewCtx.save();
+  deskewCtx.fillStyle = '#20262b';
+  deskewCtx.fillRect(0, 0, deskewCanvas.width, deskewCanvas.height);
+  deskewCtx.translate(eyeMid.x, eyeMid.y);
+  deskewCtx.rotate(-rollRad);
+  deskewCtx.drawImage(srcCanvas, -eyeMid.x, -eyeMid.y);
+  deskewCtx.restore();
+  return deskewCanvas;
+}
+
 function cropLiveThumb(srcCanvas, box) {
   try {
     const side = Math.max(box.width, box.height) * 1.45;
@@ -681,23 +800,25 @@ function cropLiveThumb(srcCanvas, box) {
 }
 
 let minSq2Buf = new Float32Array(0);
-function bestMatch(desc, liveGeo) {
-  if (!refStudentIdx.length) return { s: null, d: 9, gap: 0 };
+function bestMatch(desc, liveGeo, useUpper = false) {
+  const data = useUpper ? upperRefData : refData;
+  const idxArr = useUpper ? upperRefStudentIdx : refStudentIdx;
+  if (!idxArr.length) return { s: null, d: 9, combined: 9, gap: 0, channel: useUpper ? 'upper' : 'full' };
   if (minSq2Buf.length !== students.length) minSq2Buf = new Float32Array(students.length);
   minSqBuf.fill(1e9);
   minSq2Buf.fill(1e9);
-  const total = refStudentIdx.length;
+  const total = idxArr.length;
   for (let k = 0; k < total; k++) {
     const base = k * 128;
     let sum = 0;
     for (let j = 0; j < 128; j += 4) {
-      const d0 = desc[j] - refData[base + j];
-      const d1 = desc[j + 1] - refData[base + j + 1];
-      const d2 = desc[j + 2] - refData[base + j + 2];
-      const d3 = desc[j + 3] - refData[base + j + 3];
+      const d0 = desc[j] - data[base + j];
+      const d1 = desc[j + 1] - data[base + j + 1];
+      const d2 = desc[j + 2] - data[base + j + 2];
+      const d3 = desc[j + 3] - data[base + j + 3];
       sum += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
     }
-    const si = refStudentIdx[k];
+    const si = idxArr[k];
     if (sum < minSqBuf[si]) {
       minSq2Buf[si] = minSqBuf[si];
       minSqBuf[si] = sum;
@@ -706,15 +827,15 @@ function bestMatch(desc, liveGeo) {
     }
   }
 
-  // Blend best + 2nd-best descriptor (more robust across angles) + subtle 68-pt eye/face geometry
   let bestIdx = -1, bestCombined = 9, bestRaw = 9, secondCombined = 9;
+  const geoWeight = useUpper ? 0.14 : 0.10;
   for (let i = 0; i < minSqBuf.length; i++) {
     if (minSqBuf[i] >= 1e8) continue;
     const d1 = Math.sqrt(minSqBuf[i]);
     const d2 = minSq2Buf[i] < 1e8 ? Math.sqrt(minSq2Buf[i]) : d1;
-    const blended = d1 * 0.78 + d2 * 0.22;
-    const geoBonus = d1 < 0.68 && liveGeo && students[i].g
-      ? geoDistance(liveGeo, students[i].g) * 0.11
+    const blended = useUpper ? d1 : (d1 * 0.78 + d2 * 0.22);
+    const geoBonus = d1 < 0.70 && liveGeo && students[i].g
+      ? geoDistance(liveGeo, students[i].g) * geoWeight
       : 0;
     const combined = blended + geoBonus;
     if (combined < bestCombined) {
@@ -731,6 +852,7 @@ function bestMatch(desc, liveGeo) {
     d: bestRaw,
     combined: bestCombined,
     gap: secondCombined - bestCombined,
+    channel: useUpper ? 'upper' : 'full',
   };
 }
 
@@ -760,7 +882,7 @@ function tracePoints(ctx, pts, scale, close = false) {
   ctx.stroke();
 }
 
-function drawFaceOverlay(box, lm, scale, label, color) {
+function drawFaceOverlay(box, lm, scale, label, color, upperFocus = false) {
   const v = $('#video');
   const c = $('#overlay');
   if (!v.videoWidth) return;
@@ -781,25 +903,27 @@ function drawFaceOverlay(box, lm, scale, label, color) {
   const rad = 12;
 
   ctx.save();
-  // Draw eye, brow, nose & mouth alignment lines when enabled
   if (cfg.landmarks && lm?.positions?.length >= 68) {
     const p = lm.positions;
-    ctx.strokeStyle = 'rgba(255,255,255,0.68)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.72)';
     ctx.lineWidth = Math.max(1.5, c.width / 520);
     tracePoints(ctx, p.slice(17, 22), scale, false);
     tracePoints(ctx, p.slice(22, 27), scale, false);
-    tracePoints(ctx, p.slice(27, 36), scale, false);
-    tracePoints(ctx, p.slice(48, 60), scale, true);
+    tracePoints(ctx, p.slice(27, 31), scale, false);
+    if (!upperFocus) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      tracePoints(ctx, p.slice(48, 60), scale, true);
+    }
 
     ctx.strokeStyle = color;
-    ctx.lineWidth = Math.max(2, c.width / 400);
+    ctx.lineWidth = Math.max(2, c.width / 380);
     tracePoints(ctx, p.slice(36, 42), scale, true);
     tracePoints(ctx, p.slice(42, 48), scale, true);
 
     const le = ptAvg(p.slice(36, 42));
     const re = ptAvg(p.slice(42, 48));
     ctx.fillStyle = color;
-    for (const pt of [le, re, p[30]]) {
+    for (const pt of [le, re, p[29]]) {
       ctx.beginPath();
       ctx.arc(pt.x * scale, pt.y * scale, Math.max(3, c.width / 260), 0, Math.PI * 2);
       ctx.fill();
@@ -867,8 +991,8 @@ function shouldPauseInference() {
 }
 
 function getDetectorOptions(forceSsd = false) {
-  if (forceSsd || (cfg.highAcc && !cfg.lite)) {
-    return new faceapi.SsdMobilenetv1Options({ minConfidence: 0.36 });
+  if (forceSsd || injuryMode || (cfg.highAcc && !cfg.lite)) {
+    return new faceapi.SsdMobilenetv1Options({ minConfidence: injuryMode ? 0.24 : 0.34 });
   }
   return new faceapi.TinyFaceDetectorOptions({
     inputSize: cfg.lite ? 224 : 320,
@@ -893,6 +1017,7 @@ async function analyzeCurrentFrame(forceInstant = false) {
   const det = await faceapi
     .detectSingleFace(scanCanvas, detOpts)
     .withFaceLandmarks()
+    .withFaceExpressions()
     .withFaceDescriptor();
 
   if (!det) {
@@ -901,9 +1026,12 @@ async function analyzeCurrentFrame(forceInstant = false) {
     prevDesc = null;
     candidate = { code: null, n: 0 };
     drawFaceOverlay(null);
+    if (!injuryMode) setFaceStatePill('');
     if (!locked) {
       setCamStatus('พร้อมสแกนใบหน้าและดวงตา', 'live');
-      $('#camHint').textContent = 'มองตรงที่กล้อง ให้เห็นดวงตาและใบหน้าชัดเจน';
+      $('#camHint').textContent = injuryMode
+        ? 'โหมดผู้ป่วยบาดเจ็บ/แมสก์: ให้เห็นดวงตาและช่วงบนของใบหน้า'
+        : 'มองตรงที่กล้อง ยิ้ม ปากขยับ หรือใส่แมสก์ก็สแกนได้';
     }
     return 'no_face';
   }
@@ -917,70 +1045,123 @@ async function analyzeCurrentFrame(forceInstant = false) {
   if (sb.width < targetW * 0.11) {
     prevCenter = null;
     prevDesc = null;
-    drawFaceOverlay(fullBox, det.landmarks, scale, 'ขยับเข้ามาใกล้อีกนิด', 'hsl(36 90% 44%)');
+    drawFaceOverlay(fullBox, det.landmarks, scale, 'ขยับเข้ามาใกล้อีกนิด', 'hsl(36 90% 44%)', injuryMode);
     $('#camHint').textContent = 'ขยับใบหน้าเข้ามาใกล้กล้องอีกนิด';
     return 'too_far';
   }
 
-  // Sharpness check (skip severely motion-blurred frames during auto-scan)
-  if (!forceInstant) {
+  if (!forceInstant && !injuryMode) {
     const sharp = faceSharpness(scanCtx, sb, targetW, targetH);
-    if (sharp < 18) {
-      drawFaceOverlay(fullBox, det.landmarks, scale, 'นิ่งสักครู่…', 'hsl(36 90% 44%)');
-      $('#camHint').textContent = 'ถือกล้องหรือหยุดนิ่งสักครู่เพื่อให้ภาพชัด';
+    if (sharp < 16) {
+      drawFaceOverlay(fullBox, det.landmarks, scale, 'นิ่งสักครู่…', 'hsl(36 90% 44%)', false);
+      $('#camHint').textContent = 'หยุดนิ่งสักครู่เพื่อให้ภาพชัด';
       return 'blurry';
     }
   }
 
-  const analysis = analyzeFaceLandmarks(det.landmarks);
-  if (analysis && !analysis.eyesOpen) {
-    drawFaceOverlay(fullBox, det.landmarks, scale, 'ลืมตามองที่กล้อง', 'hsl(36 90% 44%)');
-    $('#camHint').textContent = 'กรุณาลืมตาและมองตรงที่กล้อง';
-    return 'eyes_closed';
-  }
-  if (analysis && !analysis.frontal && !forceInstant) {
-    drawFaceOverlay(fullBox, det.landmarks, scale, 'หันหน้าตรงที่กล้อง', 'hsl(36 90% 44%)');
-    $('#camHint').textContent = 'หันหน้าตรงเข้าหากล้องเพื่ออ่านรายละเอียดดวงตาและใบหน้า';
-    return 'off_angle';
+  let analysis = analyzeFaceLandmarks(det.landmarks, det.expressions);
+  // Only skip pure mid-blink frames; NEVER block squinting in pain, smiling, or talking!
+  if (analysis?.fullyBlinking && !forceInstant && !injuryMode) {
+    drawFaceOverlay(fullBox, det.landmarks, scale, 'กำลังตรวจดวงตา…', 'hsl(197 72% 40%)', false);
+    return 'blink';
   }
 
-  // Smooth descriptor across consecutive steady frames
+  // Detect automatic lower-face occlusion (surgical mask / gauze / bandage / hand over mouth)
+  const lowerOccluded = detectLowerFaceOcclusion(scanCtx, det.landmarks, sb, targetW, targetH);
+
+  // Automatic head-tilt deskew for dizzy/injured patients tilting their head (11..48 deg)
+  let activeCanvas = scanCanvas;
+  let activeDet = det;
+  let deskewed = false;
+  if (analysis?.tilted) {
+    const rotC = createDeskewedCanvas(scanCanvas, analysis.eyeMid, analysis.rollRad);
+    const rdet = await faceapi
+      .detectSingleFace(rotC, getDetectorOptions(true))
+      .withFaceLandmarks()
+      .withFaceDescriptor();
+    if (rdet) {
+      activeCanvas = rotC;
+      activeDet = rdet;
+      deskewed = true;
+      const reAn = analyzeFaceLandmarks(rdet.landmarks, det.expressions);
+      if (reAn) analysis = { ...analysis, geo: reAn.geo };
+    }
+  }
+
+  // Adaptive status tags for nurse visibility
+  const adaptiveTags = [];
+  if (injuryMode) adaptiveTags.push('โหมดบาดเจ็บ/แมสก์');
+  else if (lowerOccluded) adaptiveTags.push('ตรวจพบปิดช่วงล่าง/แมสก์');
+  if (analysis?.smiling) adaptiveTags.push('กำลังยิ้ม');
+  if (analysis?.mouthMoving) adaptiveTags.push('ปากขยับ');
+  if (analysis?.painOrDiscomfort || analysis?.squinting) adaptiveTags.push('สีหน้าไม่สบาย/หรี่ตา');
+  if (deskewed) adaptiveTags.push('ปรับมุมเอียงอัตโนมัติ');
+
+  const needUpperAssist = injuryMode || lowerOccluded || analysis?.smiling || analysis?.mouthMoving || analysis?.painOrDiscomfort;
+  if (adaptiveTags.length) {
+    setFaceStatePill(`ปรับโหมด: ${adaptiveTags.slice(0, 2).join(' · ')}`, injuryMode || lowerOccluded);
+  } else {
+    setFaceStatePill('');
+  }
+
+  // Temporal descriptor smoothing while head stays steady
   const cx = sb.x + sb.width / 2;
   const cy = sb.y + sb.height / 2;
-  const raw = det.descriptor;
+  const raw = activeDet.descriptor;
   let query = raw;
-  if (!forceInstant && prevDesc && prevCenter && Math.hypot(cx - prevCenter.x, cy - prevCenter.y) < targetW * 0.16) {
+  if (!forceInstant && prevDesc && prevCenter && Math.hypot(cx - prevCenter.x, cy - prevCenter.y) < targetW * 0.18) {
     for (let i = 0; i < 128; i++) smoothDesc[i] = raw[i] * 0.6 + prevDesc[i] * 0.4;
     query = smoothDesc;
   }
   prevDesc = Float32Array.from(query);
   prevCenter = { x: cx, y: cy };
 
-  // Save clean live face sample for 1-tap or auto adaptive learning
+  // Channel 1: Full-face matching (+ rigid upper-face cranial ratios)
+  let best = bestMatch(query, analysis?.geo || null, false);
+
+  // Channel 2: Upper-face/mask-focused matching whenever patient is smiling, talking, grimacing, injured, or masked!
+  let liveUpperDesc = null;
+  if (upperRefStudentIdx.length && (injuryMode || lowerOccluded || (needUpperAssist && best.d >= 0.38) || (forceInstant && best.d >= 0.42))) {
+    const uVec = await extractUpperFaceDescriptor(activeCanvas, activeDet.landmarks, activeDet.detection.box);
+    if (uVec) {
+      liveUpperDesc = Array.from(uVec, (x) => Math.round(x * 10000) / 10000);
+      const upperMatch = bestMatch(uVec, analysis?.geo || null, true);
+      // Prefer upper-face match when lower face is occluded/moving or when upper-face scores better
+      if (upperMatch.s && (injuryMode || lowerOccluded || upperMatch.combined + 0.015 < best.combined)) {
+        best = upperMatch;
+      }
+    }
+  }
+
+  // Save clean live sample for 1-tap or auto learning
   lastLiveFace = {
     desc: Array.from(query, (x) => Math.round(x * 10000) / 10000),
+    upperDesc: liveUpperDesc,
     geo: analysis?.geo || null,
-    photo: cropLiveThumb(scanCanvas, sb),
+    photo: cropLiveThumb(activeCanvas, activeDet.detection.box),
     ts: Date.now(),
   };
 
-  const m = bestMatch(query, analysis?.geo || null);
-  const thr = forceInstant ? Math.min(0.58, cfg.thr + 0.04) : cfg.thr;
-  const strong = m.s && m.d < 0.40;
-  const pass = m.s && m.d < thr && (m.d < thr - 0.05 || m.gap > 0.015 || forceInstant);
+  // Adaptive threshold: give gentle extra room when smiling, mouth moving, masked, or in Injury Mode
+  const adaptBonus = (injuryMode || lowerOccluded) ? 0.055 : (needUpperAssist ? 0.035 : 0);
+  const thr = Math.min(0.60, cfg.thr + adaptBonus + (forceInstant ? 0.03 : 0));
+  const strong = best.s && best.d < 0.40;
+  const pass = best.s && best.d < thr && (best.d < thr - 0.045 || best.gap > 0.014 || forceInstant);
 
   if (strong || pass) {
-    const conf = Math.round(Math.max(52, Math.min(99, (1 - m.d * 0.84) * 100)));
-    drawFaceOverlay(fullBox, det.landmarks, scale, `${m.s._short} · ${conf}%`, 'hsl(150 62% 32%)');
-    $('#camHint').textContent = `ตรวจพบดวงตาและใบหน้าตรงกับ ${m.s.name}`;
+    const conf = Math.round(Math.max(52, Math.min(99, (1 - best.d * 0.82) * 100)));
+    const modeNote = best.channel === 'upper' ? ' (ช่วงตาและบนใบหน้า)' : '';
+    drawFaceOverlay(fullBox, det.landmarks, scale, `${best.s._short} · ${conf}%`, 'hsl(150 62% 32%)', best.channel === 'upper');
+    $('#camHint').textContent = `ตรวจพบตรงกับ ${best.s.name}${modeNote}`;
 
-    if (candidate.code === m.s.code) candidate.n++;
-    else candidate = { code: m.s.code, n: 1 };
+    if (candidate.code === best.s.code) candidate.n++;
+    else candidate = { code: best.s.code, n: 1 };
 
-    const cool = forceInstant ? 0 : (cooldown.get(m.s.code) || 0);
+    const cool = forceInstant ? 0 : (cooldown.get(best.s.code) || 0);
     const needed = (strong || forceInstant) ? 1 : 2;
     if (candidate.n >= needed && !locked && Date.now() > cool) {
-      selectStudent(m.s, { method: 'สแกนใบหน้าและดวงตา', confidence: conf, liveDesc: lastLiveFace });
+      const methodLabel = best.channel === 'upper' ? 'สแกนดวงตา/ช่วงบน (โหมดยืดหยุ่น)' : 'สแกนใบหน้าและดวงตา';
+      selectStudent(best.s, { method: methodLabel, confidence: conf, liveDesc: lastLiveFace });
       feedback(true);
       return 'matched';
     }
@@ -988,11 +1169,11 @@ async function analyzeCurrentFrame(forceInstant = false) {
   }
 
   candidate = { code: null, n: 0 };
-  drawFaceOverlay(fullBox, det.landmarks, scale, 'ยังไม่พบในฐานข้อมูล', 'hsl(197 72% 40%)');
+  drawFaceOverlay(fullBox, det.landmarks, scale, 'กำลังวิเคราะห์ช่วงตาและใบหน้า…', 'hsl(197 72% 40%)', injuryMode || lowerOccluded);
   if (!locked) {
     $('#camHint').textContent = forceInstant
       ? 'ยังไม่ตรงกับข้อมูลที่มี — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" ได้'
-      : 'มองตรงในที่สว่าง หรือกด "สแกนทันที" / ค้นหาชื่อด้านล่าง';
+      : 'มองกล้องตรงๆ หรือกดปุ่มรูปพลาสเตอร์เพื่อเปิดโหมดผู้ป่วยบาดเจ็บ/แมสก์';
   }
   return 'unknown';
 }
@@ -1084,8 +1265,9 @@ function selectStudent(s, info) {
   $('#stAdvisor').textContent = s.advisor ? `ครูที่ปรึกษา: ${s.advisor}` : '';
 
   const mt = $('#stMatch');
-  if (info.method === 'สแกนใบหน้าและดวงตา') {
-    mt.innerHTML = `<svg class="ic"><use href="#i-eye"/></svg>ตรวจดวงตาและใบหน้าตรงกัน ${info.confidence}%`;
+  const isFaceScan = String(info.method || '').startsWith('สแกน');
+  if (isFaceScan) {
+    mt.innerHTML = `<svg class="ic"><use href="#i-eye"/></svg>${esc(info.method)} ${info.confidence}%`;
     mt.className = `match ${info.confidence >= 60 ? 'hi' : 'mid'}`;
   } else {
     mt.innerHTML = `<svg class="ic"><use href="#i-search"/></svg>${esc(info.method || 'เลือกจากรายชื่อ')}`;
@@ -1102,7 +1284,7 @@ function selectStudent(s, info) {
   // 1-tap live face learning when a fresh live camera face was just captured (< 12s)
   const freshLive = lastLiveFace && (Date.now() - lastLiveFace.ts < 12000);
   const learnBar = $('#learnFaceBar');
-  if (freshLive && (info.method !== 'สแกนใบหน้าและดวงตา' || (info.confidence || 0) < 75 || s.d.length < 4)) {
+  if (freshLive && (!isFaceScan || (info.confidence || 0) < 75 || s.d.length < 4)) {
     learnBar.classList.remove('hidden');
   } else {
     learnBar.classList.add('hidden');
@@ -1270,13 +1452,19 @@ function appendLiveFaceToStudent(s, sample, silent = false) {
     code: s.code, name: s.name, room: s.room, no: s.no || '',
     advisor: s.advisor || '', allergy: s.allergy || '', chronic: s.chronic || '',
     phone: s.phone || '', photo: s.photo || sample.photo || '',
-    d: (s.d || []).map((v) => [...v]), g: s.g ? [...s.g] : null, custom: true,
+    d: (s.d || []).map((v) => [...v]), u: (s.u || []).map((v) => [...v]),
+    g: s.g ? [...s.g] : null, custom: true,
   };
   const descs = Array.isArray(base.d) ? base.d.map((v) => [...v]) : [];
-  // Keep up to 6 angles (keep first 3 studio photos + up to 3 latest live camera angles)
   if (descs.length >= 6) descs.splice(3, 1);
   descs.push(sample.desc);
   base.d = descs;
+  if (sample.upperDesc) {
+    const uList = Array.isArray(base.u) ? base.u.map((v) => [...v]) : [];
+    if (uList.length >= 3) uList.splice(1, 1);
+    uList.push(sample.upperDesc);
+    base.u = uList;
+  }
   if (!base.photo && sample.photo) base.photo = sample.photo;
   if (!base.g && sample.geo) base.g = sample.geo;
   custom[s.code] = base;
@@ -1313,7 +1501,7 @@ $('#recForm').addEventListener('submit', (e) => {
   }
 
   // Gentle auto-learning: if high-confidence live face was scanned and student has < 5 samples, remember real-room lighting angle
-  if (cfg.autoLearn && lockedInfo?.method === 'สแกนใบหน้าและดวงตา' && (lockedInfo.confidence || 0) >= 68 && lockedInfo.liveDesc && locked.d.length < 5) {
+  if (cfg.autoLearn && String(lockedInfo?.method || '').startsWith('สแกน') && (lockedInfo.confidence || 0) >= 68 && lockedInfo.liveDesc && locked.d.length < 5) {
     appendLiveFaceToStudent(locked, lockedInfo.liveDesc, true);
   }
 
@@ -2263,6 +2451,7 @@ $('#bulkForm').addEventListener('submit', (e) => {
 const stDlg = $('#studentModal');
 let enrollEditingCode = null;
 let enrollDescriptors = [];
+let enrollUpperDescriptors = [];
 let enrollGeo = null;
 let enrollPhotoData = '';
 let enrollStream = null;
@@ -2286,7 +2475,7 @@ function stopEnrollCamera() {
 function updateEnrollUI() {
   $('#enrollPhoto').src = enrollPhotoData || AVATAR_FALLBACK;
   $('#enrollCount').textContent = enrollDescriptors.length
-    ? `มีตัวอย่างใบหน้าแล้ว ${enrollDescriptors.length} มุม${enrollGeo ? ' · เก็บจุดดวงตา 68 จุดแล้ว' : ''}`
+    ? `มีตัวอย่างใบหน้าแล้ว ${enrollDescriptors.length} มุม${enrollUpperDescriptors.length ? ' · รองรับโหมดบาดเจ็บ/แมสก์' : ''}`
     : 'ยังไม่มีตัวอย่างใบหน้า';
   $('#btnEnrollClearFaces').classList.toggle('hidden', enrollDescriptors.length === 0);
 }
@@ -2319,6 +2508,7 @@ function openStudentModal(code) {
     $('#sfChronic').value = s.chronic || '';
     $('#sfPhone').value = s.phone || '';
     enrollDescriptors = (s.d || []).map((v) => [...v]);
+    enrollUpperDescriptors = (s.u || []).map((v) => [...v]);
     enrollGeo = s.g ? [...s.g] : null;
     enrollPhotoData = s.photo || '';
     $('#btnDeleteStudent').classList.remove('hidden');
@@ -2326,6 +2516,7 @@ function openStudentModal(code) {
     $('#studentForm').reset();
     $('#sfCode').readOnly = false;
     enrollDescriptors = [];
+    enrollUpperDescriptors = [];
     enrollGeo = null;
     enrollPhotoData = '';
     $('#btnDeleteStudent').classList.add('hidden');
@@ -2385,7 +2576,6 @@ async function extractFaceFromSource(sourceEl, srcW, srcH) {
     .withFaceDescriptor();
   if (!det) return null;
 
-  // Crop clean square face thumbnail (180x180)
   const b = det.detection.box;
   const side = Math.max(b.width, b.height) * 1.45;
   const sx = Math.max(0, Math.min(c.width - side, b.x + b.width / 2 - side / 2));
@@ -2395,8 +2585,10 @@ async function extractFaceFromSource(sourceEl, srcW, srcH) {
   tc.getContext('2d').drawImage(c, sx, sy, Math.min(side, c.width), Math.min(side, c.height), 0, 0, 180, 180);
 
   const analysis = analyzeFaceLandmarks(det.landmarks);
+  const uVec = await extractUpperFaceDescriptor(c, det.landmarks, b);
   return {
     descriptor: Array.from(det.descriptor, (x) => Math.round(x * 10000) / 10000),
+    upperDescriptor: uVec ? Array.from(uVec, (x) => Math.round(x * 10000) / 10000) : null,
     geo: analysis?.geo || null,
     photo: tc.toDataURL('image/jpeg', 0.8),
   };
@@ -2414,6 +2606,10 @@ $('#btnEnrollSnap').addEventListener('click', async () => {
     }
     if (enrollDescriptors.length >= 6) enrollDescriptors.shift();
     enrollDescriptors.push(res.descriptor);
+    if (res.upperDescriptor) {
+      if (enrollUpperDescriptors.length >= 3) enrollUpperDescriptors.shift();
+      enrollUpperDescriptors.push(res.upperDescriptor);
+    }
     if (res.geo) enrollGeo = res.geo;
     enrollPhotoData = res.photo;
     updateEnrollUI();
@@ -2442,6 +2638,10 @@ $('#enrollUpload').addEventListener('change', async (e) => {
     }
     if (enrollDescriptors.length >= 6) enrollDescriptors.shift();
     enrollDescriptors.push(res.descriptor);
+    if (res.upperDescriptor) {
+      if (enrollUpperDescriptors.length >= 3) enrollUpperDescriptors.shift();
+      enrollUpperDescriptors.push(res.upperDescriptor);
+    }
     if (res.geo) enrollGeo = res.geo;
     enrollPhotoData = res.photo;
     updateEnrollUI();
@@ -2453,6 +2653,7 @@ $('#enrollUpload').addEventListener('change', async (e) => {
 
 $('#btnEnrollClearFaces').addEventListener('click', () => {
   enrollDescriptors = [];
+  enrollUpperDescriptors = [];
   enrollGeo = null;
   updateEnrollUI();
   $('#enrollMsg').textContent = 'ล้างตัวอย่างใบหน้าแล้ว';
@@ -2484,6 +2685,7 @@ $('#studentForm').addEventListener('submit', (e) => {
     phone: $('#sfPhone').value.trim(),
     photo: enrollPhotoData,
     d: enrollDescriptors,
+    u: enrollUpperDescriptors,
     g: enrollGeo,
     custom: true,
   };
