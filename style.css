@@ -178,7 +178,7 @@ html.boot-session .boot-splash { display: flex; }
 .view-scan.active { display: flex; flex-direction: column; gap: 10px; overflow: visible; padding-bottom: 12px; }
 .cam { position: relative; flex: 1; min-height: 170px; border-radius: var(--r-lg); overflow: hidden; background: hsl(204 28% 9%); box-shadow: var(--sh-2); isolation: isolate; container-type: size; }
 .cam video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; transform: translate3d(0, 0, 0); }
-.cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 5; pointer-events: none; transform: translate3d(0, 0, 1px); }
+.cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 5; pointer-events: none; transform: translate3d(0, 0, 1px); will-change: transform; backface-visibility: hidden; -webkit-backface-visibility: hidden; }
 .cam.mirror video { transform: scaleX(-1) translate3d(0, 0, 0); }
 .cam.dim video { filter: brightness(.45) saturate(.6); transition: filter .3s; }
 .cam-guide { position: absolute; left: 50%; top: 50%; height: 62%; max-height: 290px; max-width: 76%; height: min(64cqh, 76cqw, 290px); aspect-ratio: 3/4; transform: translate(-50%, -50%); pointer-events: none; transition: opacity .3s; container-type: size; }

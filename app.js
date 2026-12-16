@@ -1996,12 +1996,23 @@ function bestUnifiedMatch(fullVec, wideVec, upperVec, liveGeo, { mouthActive = f
 let hudTarget = null;
 let hudCurrent = null;
 let hudRafId = null;
-let hudMatchTs = 0;
+let hudMatchActive = false;
+let matchLockPending = false;
+let hudMatchPaintTs = 0;
+let hudMatchFrames = 0;
+let hudMatchRevealCb = null;
+let hudMatchSafetyTimer = null;
 
 function clearOverlay() {
   hudTarget = null;
   hudCurrent = null;
-  hudMatchTs = 0;
+  hudMatchActive = false;
+  matchLockPending = false;
+  hudMatchPaintTs = 0;
+  hudMatchFrames = 0;
+  hudMatchRevealCb = null;
+  clearTimeout(hudMatchSafetyTimer);
+  hudMatchSafetyTimer = null;
   if (hudRafId) {
     cancelAnimationFrame(hudRafId);
     hudRafId = null;
@@ -2113,16 +2124,25 @@ const HUD_MESH_106 = [
 ];
 
 function extractScaledPts(pts106OrLm, scale) {
-  if (Array.isArray(pts106OrLm) && pts106OrLm.length >= 106) {
-    return pts106OrLm.map((pt) => ({ x: pt.x * scale, y: pt.y * scale }));
+  let raw = null;
+  if (Array.isArray(pts106OrLm) && pts106OrLm.length >= 106) raw = pts106OrLm;
+  else if (pts106OrLm?.positions?.length >= 68) raw = pts106OrLm.positions;
+  if (!raw) return null;
+  const out = new Array(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    const x = raw[i]?.x * scale;
+    const y = raw[i]?.y * scale;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    out[i] = { x, y };
   }
-  if (pts106OrLm?.positions?.length >= 68) {
-    return pts106OrLm.positions.map((pt) => ({ x: pt.x * scale, y: pt.y * scale }));
-  }
-  return null;
+  return out;
 }
 
-function renderFaceHudNow(state) {
+function extractBestScaledPts(pts106, lm68, scale) {
+  return extractScaledPts(pts106, scale) || extractScaledPts(lm68, scale);
+}
+
+function renderFaceHudNow(state, fromRaf = false) {
   const v = $('#video');
   const c = $('#overlay');
   if (!v.videoWidth || !v.videoHeight || !state?.box) return;
@@ -2166,43 +2186,51 @@ function renderFaceHudNow(state) {
 
   const isMatched = String(color).includes('150');
   const isUnknown = String(color).includes('hsl(0');
-  const hudAccent = isMatched ? '#2ee89a' : isUnknown ? '#ff5c6c' : '#38f2e6';
-  const hudGlow = isMatched ? 'rgba(46,232,154,0.32)' : isUnknown ? 'rgba(255,92,108,0.24)' : 'rgba(56,242,230,0.28)';
-  const hudMid = isMatched ? 'rgba(46,232,154,0.92)' : isUnknown ? 'rgba(255,92,108,0.85)' : 'rgba(56,242,230,0.90)';
-  const hudSoft = isMatched ? 'rgba(46,232,154,0.24)' : isUnknown ? 'rgba(255,92,108,0.18)' : 'rgba(56,242,230,0.20)';
-  const hudFill = isMatched ? 'rgba(46,232,154,0.14)' : isUnknown ? 'rgba(255,92,108,0.10)' : 'rgba(56,242,230,0.12)';
-  const lw = Math.max(1.4 * dpr, Math.min(cw, ch) / 255);
+  const hudAccent = isMatched ? '#42ffa8' : isUnknown ? '#ff5c6c' : '#38f2e6';
+  const hudGlow = isMatched ? 'rgba(66,255,168,0.42)' : isUnknown ? 'rgba(255,92,108,0.24)' : 'rgba(56,242,230,0.28)';
+  const hudMid = isMatched ? 'rgba(66,255,168,0.96)' : isUnknown ? 'rgba(255,92,108,0.85)' : 'rgba(56,242,230,0.90)';
+  const hudSoft = isMatched ? 'rgba(66,255,168,0.28)' : isUnknown ? 'rgba(255,92,108,0.18)' : 'rgba(56,242,230,0.20)';
+  const hudFill = isMatched ? 'rgba(66,255,168,0.16)' : isUnknown ? 'rgba(255,92,108,0.10)' : 'rgba(56,242,230,0.12)';
+  const lw = Math.max(1.6 * dpr, Math.min(cw, ch) / 245);
 
-  // Match-only biometric animation ("มีอนิเมะชั่นเส้นหน้าแค่ตอนสแกนติดละก็หายไป"):
-  // - Before match: NO face wireframe lines (clean, fast, sleek corner brackets only)
-  // - On match lock (0 -> 480ms):
-  //     0..150ms : crisp top-to-bottom holographic sweep reveal across forehead -> brows -> eyes -> ears -> nose -> mouth -> chin
-  //   150..330ms : glowing emerald lock hold + expanding iris pulse ring
-  //   330..480ms : silky fade-out (1 -> 0) and auto-disappear!
+  // Paint-guaranteed match-only biometric animation ("มีอนิเมะชั่นเส้นหน้าแค่ตอนสแกนติดละก็หายไป"):
+  //   Frame 0 (sync): immediately visible upper-face sweep (revealFrac 0.35, alpha 0.96)
+  //   0..180ms (from first real painted rAF): crisp top-to-bottom neon emerald laser sweep (0.35 -> 1.0)
+  //   180..540ms : glowing full-face wireframe hold (forehead, ears, brows, eyes+iris pulse, nose, mouth, jaw)
+  //   @540ms (+ >=4 painted frames): reveal student card smoothly!
+  //   540..740ms : silky fade-out (1.0 -> 0.0) and auto-disappear via clearOverlay()!
   const now = performance.now();
-  const isLockPhase = Boolean(isMatched && hudMatchTs);
+  const isLockPhase = Boolean(isMatched && hudMatchActive);
   const showLockAnim = Boolean(cfg.landmarks && isLockPhase);
   let wireAlpha = 0;
   let revealFrac = 1;
   let pulseFrac = 0;
   let overallAlpha = 1;
   if (isLockPhase) {
-    const dtM = now - hudMatchTs;
-    if (dtM >= 480) {
+    const dtM = (fromRaf && hudMatchPaintTs) ? (now - hudMatchPaintTs) : 0;
+    if (hudMatchRevealCb && ((dtM >= 540 && hudMatchFrames >= 4) || dtM >= 680)) {
+      const cb = hudMatchRevealCb;
+      hudMatchRevealCb = null;
+      clearTimeout(hudMatchSafetyTimer);
+      hudMatchSafetyTimer = null;
+      cb();
+    }
+    if (dtM >= 740 && !hudMatchRevealCb) {
       clearOverlay();
       return;
     }
-    if (dtM < 150) {
-      const t = dtM / 150;
-      revealFrac = 1 - (1 - t) * (1 - t); // easeOutQuad sweep
-      wireAlpha = 0.85 + 0.15 * t;
-    } else if (dtM < 330) {
+    if (dtM < 180) {
+      const t = dtM / 180;
+      const ease = 1 - (1 - t) * (1 - t);
+      revealFrac = 0.35 + 0.65 * ease;
+      wireAlpha = 0.96 + 0.04 * t;
+    } else if (dtM < 540) {
       revealFrac = 1;
       wireAlpha = 1;
-      pulseFrac = (dtM - 150) / 180;
+      pulseFrac = (dtM - 180) / 360;
     } else {
       revealFrac = 1;
-      wireAlpha = Math.max(0, 1 - (dtM - 330) / 150);
+      wireAlpha = Math.max(0, 1 - (dtM - 540) / 200);
       overallAlpha = wireAlpha;
     }
   }
@@ -2451,9 +2479,14 @@ function renderFaceHudNow(state) {
 function tickHudLoop() {
   hudRafId = null;
   if (!hudTarget || !cameraReady || document.hidden) return;
-  if (performance.now() - hudTarget.ts > 900) {
+  const now = performance.now();
+  if (!hudMatchActive && now - hudTarget.ts > 900) {
     clearOverlay();
     return;
+  }
+  if (hudMatchActive) {
+    if (!hudMatchPaintTs) hudMatchPaintTs = now;
+    hudMatchFrames++;
   }
   const alpha = 0.48;
   if (!hudCurrent || !hudCurrent.pts || !hudTarget.pts || hudCurrent.pts.length !== hudTarget.pts.length) {
@@ -2464,7 +2497,7 @@ function tickHudLoop() {
       color: hudTarget.color,
       upperFocus: hudTarget.upperFocus,
     };
-  } else {
+  } else if (!hudMatchActive) {
     hudCurrent.box.x += (hudTarget.box.x - hudCurrent.box.x) * alpha;
     hudCurrent.box.y += (hudTarget.box.y - hudCurrent.box.y) * alpha;
     hudCurrent.box.width += (hudTarget.box.width - hudCurrent.box.width) * alpha;
@@ -2477,24 +2510,23 @@ function tickHudLoop() {
     hudCurrent.color = hudTarget.color;
     hudCurrent.upperFocus = hudTarget.upperFocus;
   }
-  renderFaceHudNow(hudCurrent);
+  renderFaceHudNow(hudCurrent, true);
   if (hudTarget) hudRafId = requestAnimationFrame(tickHudLoop);
 }
 
-function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = false) {
-  if (!box) {
-    clearOverlay();
-    return;
+function triggerMatchOverlay(box, pts106, lm68, scale, label, upperFocus = false, onReveal = null) {
+  if (hudRafId) {
+    cancelAnimationFrame(hudRafId);
+    hudRafId = null;
   }
+  clearTimeout(hudMatchSafetyTimer);
+  const pts = extractBestScaledPts(pts106, lm68, scale || 1);
+  const color = 'hsl(150 62% 32%)';
   const now = performance.now();
-  const isMatched = String(color).includes('150');
-  if (!hudTarget) hudMatchTs = 0;
-  if (isMatched && !hudMatchTs) {
-    hudMatchTs = now;
-  } else if (!isMatched) {
-    hudMatchTs = 0;
-  }
-  const pts = isMatched ? extractScaledPts(pts106OrLm, scale || 1) : null;
+  hudMatchActive = true;
+  hudMatchPaintTs = 0; // Clock starts ONLY on first actual painted rAF frame (immune to WASM/GC stalls!)
+  hudMatchFrames = 0;
+  hudMatchRevealCb = onReveal;
   hudTarget = {
     box: { x: box.x, y: box.y, width: box.width, height: box.height },
     pts,
@@ -2503,20 +2535,48 @@ function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = fals
     upperFocus,
     ts: now,
   };
-  if (!hudCurrent || !hudCurrent.pts || !pts || hudCurrent.pts.length !== pts.length) {
-    hudCurrent = {
-      box: { ...hudTarget.box },
-      pts: pts ? pts.map((pt) => ({ x: pt.x, y: pt.y })) : null,
-      label,
-      color,
-      upperFocus,
-    };
-  } else {
-    hudCurrent.label = label;
-    hudCurrent.color = color;
-    hudCurrent.upperFocus = upperFocus;
+  hudCurrent = {
+    box: { ...hudTarget.box },
+    pts: pts ? pts.map((pt) => ({ x: pt.x, y: pt.y })) : null,
+    label,
+    color,
+    upperFocus,
+  };
+  // Paint frame 0 immediately with visible upper-face sweep so user sees lines from millisecond 0
+  renderFaceHudNow(hudCurrent, false);
+  hudRafId = requestAnimationFrame(tickHudLoop);
+  // Hard fallback safety cap ONLY if browser tab gets backgrounded mid-animation
+  hudMatchSafetyTimer = setTimeout(() => {
+    const cb = hudMatchRevealCb;
+    hudMatchRevealCb = null;
+    if (cb) cb();
+    clearOverlay();
+  }, 1100);
+}
+
+function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = false) {
+  if (hudMatchActive) return;
+  if (!box) {
+    clearOverlay();
+    return;
   }
-  renderFaceHudNow(hudCurrent);
+  const now = performance.now();
+  hudTarget = {
+    box: { x: box.x, y: box.y, width: box.width, height: box.height },
+    pts: null,
+    label,
+    color,
+    upperFocus,
+    ts: now,
+  };
+  hudCurrent = {
+    box: { ...hudTarget.box },
+    pts: null,
+    label,
+    color,
+    upperFocus,
+  };
+  renderFaceHudNow(hudCurrent, false);
   if (hudTarget && !hudRafId) hudRafId = requestAnimationFrame(tickHudLoop);
 }
 
@@ -2528,7 +2588,7 @@ function scheduleScan(ms) {
 
 function shouldPauseInference() {
   if (!scanning || !cameraReady || !detectorReady || document.hidden) return true;
-  if (matchLockPending || hudMatchTs > 0) return true;
+  if (matchLockPending || hudMatchActive) return true;
   if ($('#studentModal').open || $('#detailModal').open || $('#passModal').open || $('#bulkModal').open || $('#qrModal').open) return true;
   if (isMobileLayout()) {
     if (activeTab !== 'scan' || locked !== null) return true;
@@ -2626,7 +2686,6 @@ async function detectBestFaceOnCanvas(canvas, { forceDual = false, withExpr = tr
 }
 
 // Shared unified 106-pt + 3-Channel ArcFace 512-d matcher for BOTH live camera frames and native mobile photo scans
-let matchLockPending = false;
 async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPhoto = false, overlayScale = 1 } = {}) {
   if (!detectorReady && !isPhoto) return 'not_ready';
   const targetW = srcCanvas.width;
@@ -2698,7 +2757,6 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
   if (lm106Sess) {
     try { pts106 = await detect106FromCanvas(srcCanvas, sb); } catch { pts106 = null; }
   }
-  const overlayLm = pts106 || det.landmarks;
   const pts5 = pts106 ? get5Pts106(pts106) : get5PtsFrom68(det.landmarks);
   const pts3 = pts106 ? get3Pts106(pts106) : get3PtsFrom68(det.landmarks);
   const analysis = pts106
@@ -2863,17 +2921,26 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
         : isUpper ? 'สแกน 106 จุด (ช่วงตา/คิ้ว)' : isUnified ? 'สแกน 106 จุด (ทั้งหน้า+หู)' : 'สแกน 106 จุด + ArcFace';
       const matchedStudent = best.s;
       const matchedLive = lastLiveFace;
-      feedback(true);
       if (isPhoto) {
+        feedback(true);
         selectStudent(matchedStudent, { method: methodLabel, confidence: conf, liveDesc: matchedLive });
       } else {
-        // Trigger the match-only emerald wireframe flourish (sweeps on -> holds -> fades out & vanishes at 480ms)
-        drawFaceOverlay(fullBox, overlayLm, overlayScale, `${matchedStudent._short} · ${conf}%`, 'hsl(150 62% 32%)', isUpper || lowerOccluded);
+        // Paint-guaranteed match wireframe animation: sweeps on -> holds visibly -> opens sheet -> fades out & vanishes!
         matchLockPending = true;
-        setTimeout(() => {
-          matchLockPending = false;
-          if (!locked) selectStudent(matchedStudent, { method: methodLabel, confidence: conf, liveDesc: matchedLive });
-        }, 340);
+        triggerMatchOverlay(
+          fullBox,
+          pts106,
+          det.landmarks,
+          overlayScale,
+          `${matchedStudent._short} · ${conf}%`,
+          isUpper || lowerOccluded,
+          () => {
+            matchLockPending = false;
+            if (!locked) selectStudent(matchedStudent, { method: methodLabel, confidence: conf, liveDesc: matchedLive });
+          },
+        );
+        // Defer WebAudio beep 20ms so AudioContext creation never stalls frame 0 of the wireframe on mobile
+        setTimeout(() => feedback(true), 20);
       }
       return 'matched';
     }
@@ -2933,7 +3000,7 @@ async function runScanStep() {
     const res = await analyzeCurrentFrame(false);
     if (res === 'no_face') nextDelay = emptyFrames > 10 ? 160 : 85;
     else if (res === 'confirming' || res === 'warming') nextDelay = 35;
-    else if (res === 'matched') nextDelay = 520;
+    else if (res === 'matched') nextDelay = 780;
   } catch (e) {
     console.warn(e);
     nextDelay = 200;
@@ -3145,7 +3212,7 @@ function selectStudent(s, info) {
   $('.sheet-scroll').scrollTop = 0;
 }
 
-$('#btnStudentCancel').addEventListener('click', () => clearStudent(4000));
+$('#btnStudentCancel').addEventListener('click', () => clearStudent(1200));
 $('#btnStudentCheckin').addEventListener('click', () => {
   if (!locked) return;
   if (openFor(locked.code)) {
@@ -3213,16 +3280,16 @@ function clearStudent(coolMs = 0) {
   $('#studentBox').classList.add('hidden');
   $('#cam').classList.remove('dim');
   if (cameraReady && scanning) {
-    setCamStatus('พร้อมสแกนใบหน้าและดวงตา', 'live');
-    $('#camHint').textContent = 'มองตรงที่กล้อง ให้เห็นดวงตาและใบหน้าชัดเจน';
+    setCamStatus('พร้อมสแกนโครงหน้าอัตโนมัติ', 'live');
+    $('#camHint').textContent = 'มองตรงที่กล้อง สแกนอัตโนมัติทั้งหน้าปกติ ยิ้ม ใส่แมสก์ หรือบาดเจ็บ';
   }
 }
 
-$('#btnClear').addEventListener('click', () => clearStudent(4000));
-$('#sheetBackdrop').addEventListener('click', () => clearStudent(3500));
+$('#btnClear').addEventListener('click', () => clearStudent(1200));
+$('#sheetBackdrop').addEventListener('click', () => clearStudent(1200));
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && locked && !$('#detailModal').open && !$('#studentModal').open && !$('#passModal').open) {
-    clearStudent(3500);
+    clearStudent(1200);
   }
 });
 
@@ -3248,7 +3315,7 @@ document.addEventListener('keydown', (e) => {
   const end = () => {
     if (!dragging) return;
     dragging = false; sheet.style.transition = '';
-    if (dy > 95) clearStudent(3500);
+    if (dy > 95) clearStudent(1200);
     else sheet.style.transform = '';
   };
   sheet.addEventListener('touchend', end, { passive: true });
