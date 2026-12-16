@@ -1,8 +1,10 @@
-// Build encrypted face database v5 using InsightFace ArcFace 512-d (w600k_mbf.onnx).
-// Extracts per student:
-//  - d: 3 full-face 512-d ArcFace embeddings (original, mirrored, indoor-contrast) as compact base64 Int16
-//  - u: 1 upper-face (lower-face neutralized) 512-d ArcFace embedding for smiling/talking/masked/injured patients
-//  - g: 6 rigid upper-face cranial geometry ratios
+// Build encrypted face database v6 using full InsightFace pipeline:
+//   - 2d106det.onnx (106-pt dense landmarks: pupils, eyelids, full eyebrows, nose/nostrils, lips, 33-pt ear-to-ear jaw contour)
+//   - w600k_mbf.onnx (ArcFace 512-d WebFace600K) across 3 complementary biometric channels:
+//     * d: 3 Inner-Face 512-d embeddings (Flip-TTA canonical, original, indoor-contrast) [eyes, eyebrows, nose, mouth]
+//     * w: 1 Wide Whole-Face + Ear-to-Ear 512-d embedding (0.78x Flip-TTA) [both ears, full eyebrows, jaw, chin, eyes, nose, mouth]
+//     * u: 1 Upper-Face Masked 512-d embedding (Flip-TTA, y<68) [mask/injury/wide-smile resilience]
+//     * g: 18-feature 106-point full-face biometric anatomy (eyes 4, eyebrows 4, nose 4, ear-line/jaw 4, mouth 2)
 // Usage: node build.js <PIN> <outDir>
 const fs = require('fs');
 const path = require('path');
@@ -18,6 +20,7 @@ const OUT = process.argv[3];
 const SEED = '/home/antigravity/korakodaipro-ui/music2-classroom-nikhomwit/seed';
 const MODEL = path.join(__dirname, 'node_modules/@vladmandic/face-api/model');
 const ARCFACE = '/home/antigravity/arcface/w600k_mbf.onnx';
+const LM106 = '/home/antigravity/arcface/2d106det.onnx';
 
 const ARC_DST = [
   [38.2946, 51.6963],
@@ -26,19 +29,16 @@ const ARC_DST = [
   [41.5493, 92.3655],
   [70.7299, 92.2041],
 ];
+// Wide 0.78x alignment keeping BOTH ears, full eyebrows, hairline, and full jaw/chin inside 112x112
+const ARC_WIDE = ARC_DST.map(([x, y]) => [56 + (x - 56) * 0.78, 54 + (y - 54) * 0.78]);
 
 function ptDist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
-function ptAvg(pts) {
-  let x = 0, y = 0;
-  for (const p of pts) { x += p.x; y += p.y; }
-  return { x: x / pts.length, y: y / pts.length };
-}
-
-function get5Pts(lm) {
-  const p = lm.positions;
-  const le = ptAvg(p.slice(36, 42));
-  const re = ptAvg(p.slice(42, 48));
-  return [[le.x, le.y], [re.x, re.y], [p[30].x, p[30].y], [p[48].x, p[48].y], [p[54].x, p[54].y]];
+function l2norm(v) {
+  let n = 0;
+  for (let i = 0; i < v.length; i++) n += v[i] * v[i];
+  n = Math.sqrt(n) || 1;
+  for (let i = 0; i < v.length; i++) v[i] /= n;
+  return v;
 }
 
 function fitSim2D(src, dst) {
@@ -58,14 +58,57 @@ function fitSim2D(src, dst) {
   return { a, b, tx: dx - (a * sx - b * sy), ty: dy - (b * sx + a * sy) };
 }
 
-function align112(srcCanvas, lm, maskLower = false) {
-  const { a, b, tx, ty } = fitSim2D(get5Pts(lm), ARC_DST);
+async function detect106(lmSess, srcCanvas, box) {
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+  const side = Math.max(box.width, box.height) * 1.5;
+  const scale = 192 / side;
+  const ac = createCanvas(192, 192);
+  const ctx = ac.getContext('2d');
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, 192, 192);
+  ctx.setTransform(scale, 0, 0, scale, 96 - cx * scale, 96 - cy * scale);
+  ctx.drawImage(srcCanvas, 0, 0);
+  const d = ctx.getImageData(0, 0, 192, 192).data;
+  const buf = new Float32Array(3 * 192 * 192);
+  const stride = 192 * 192;
+  for (let i = 0; i < stride; i++) {
+    buf[i] = d[i * 4];
+    buf[stride + i] = d[i * 4 + 1];
+    buf[2 * stride + i] = d[i * 4 + 2];
+  }
+  const res = await lmSess.run({ [lmSess.inputNames[0]]: new ort.Tensor('float32', buf, [1, 3, 192, 192]) });
+  const raw = res[lmSess.outputNames[0]].data;
+  const pts = new Array(106);
+  for (let i = 0; i < 106; i++) {
+    pts[i] = { x: cx + raw[i * 2] * (side / 2), y: cy + raw[i * 2 + 1] * (side / 2) };
+  }
+  return pts;
+}
+
+function get5Pts106(pts) {
+  return [
+    [pts[38].x, pts[38].y], // left pupil
+    [pts[88].x, pts[88].y], // right pupil
+    [pts[86].x, pts[86].y], // nose tip
+    [pts[52].x, pts[52].y], // left mouth corner
+    [pts[61].x, pts[61].y], // right mouth corner
+  ];
+}
+
+function align112(srcCanvas, pts5, dst, { flip = false, maskLower = false } = {}) {
+  const { a, b, tx, ty } = fitSim2D(pts5, dst);
   const c = createCanvas(112, 112);
   const ctx = c.getContext('2d');
-  ctx.setTransform(a, b, -b, a, tx, ty);
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, 112, 112);
+  if (flip) {
+    ctx.translate(112, 0);
+    ctx.scale(-1, 1);
+  }
+  ctx.transform(a, b, -b, a, tx, ty);
   ctx.drawImage(srcCanvas, 0, 0);
   if (maskLower) {
-    // In canonical 112x112 ArcFace space, nose tip is at y=71.7 -> mask below y=68 for mask/injury/expression invariance
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = '#dce7ee';
     ctx.fillRect(0, 68, 112, 44);
@@ -83,12 +126,15 @@ async function embedArcFace(sess, aligned112) {
     f[2 * stride + i] = (data[i * 4 + 2] - 127.5) / 127.5;
   }
   const res = await sess.run({ [sess.inputNames[0]]: new ort.Tensor('float32', f, [1, 3, 112, 112]) });
-  const out = Float32Array.from(res[sess.outputNames[0]].data);
-  let norm = 0;
-  for (let i = 0; i < out.length; i++) norm += out[i] * out[i];
-  norm = Math.sqrt(norm) || 1;
-  for (let i = 0; i < out.length; i++) out[i] /= norm;
-  return out;
+  return l2norm(Float32Array.from(res[sess.outputNames[0]].data));
+}
+
+async function embedFlipTTA(sess, srcCanvas, pts5, dst, maskLower = false) {
+  const e1 = await embedArcFace(sess, align112(srcCanvas, pts5, dst, { flip: false, maskLower }));
+  const e2 = await embedArcFace(sess, align112(srcCanvas, pts5, dst, { flip: true, maskLower }));
+  const fused = new Float32Array(512);
+  for (let i = 0; i < 512; i++) fused[i] = e1[i] + e2[i];
+  return { tta: l2norm(fused), orig: e1 };
 }
 
 function encodeVecQ16(vec) {
@@ -100,30 +146,48 @@ function encodeVecQ16(vec) {
   return Buffer.from(i16.buffer).toString('base64');
 }
 
-function extractUpperFaceGeo(lm) {
-  const p = lm?.positions;
-  if (!p || p.length < 68) return null;
-  const lEye = ptAvg(p.slice(36, 42));
-  const rEye = ptAvg(p.slice(42, 48));
-  const iod = ptDist(lEye, rEye);
+// 18-feature full-face biometric anatomy from InsightFace 106 points:
+// Eyes (0..3), Eyebrows (4..7), Nose (8..11), Ear-line & Jaw (12..15), Mouth (16..17)
+function extractAnatomy106(p) {
+  if (!p || p.length < 106) return null;
+  const le = p[38], re = p[88];
+  const iod = ptDist(le, re);
   if (iod < 8) return null;
-  const eyeMid = { x: (lEye.x + rEye.x) / 2, y: (lEye.y + rEye.y) / 2 };
-  const lEyeW = ptDist(p[36], p[39]);
-  const rEyeW = ptDist(p[42], p[45]);
+  const eyeMid = { x: (le.x + re.x) / 2, y: (le.y + re.y) / 2 };
+  const lEyeW = ptDist(p[35], p[39]);
+  const rEyeW = ptDist(p[89], p[93]);
+  const lEyeH = ptDist(p[40], p[33]);
+  const rEyeH = ptDist(p[94], p[87]);
   return [
+    // Eyes (0..3)
     ((lEyeW + rEyeW) / 2) / iod,
-    ptDist(p[39], p[42]) / iod,
-    ptDist(p[36], p[45]) / iod,
-    ptDist(eyeMid, p[29]) / iod,
-    ptDist(p[17], p[26]) / iod,
-    ptDist(p[0], p[16]) / iod,
+    ptDist(p[39], p[89]) / iod,
+    ptDist(p[35], p[93]) / iod,
+    ((lEyeH + rEyeH) / 2) / iod,
+    // Eyebrows (4..7)
+    ptDist(p[43], p[101]) / iod,
+    ptDist(p[46], p[97]) / iod,
+    ((ptDist(p[49], le) + ptDist(p[104], re)) / 2) / iod,
+    ((ptDist(p[49], p[45]) + ptDist(p[104], p[99])) / 2) / iod,
+    // Nose (8..11)
+    ptDist(p[72], p[86]) / iod,
+    ptDist(eyeMid, p[86]) / iod,
+    ptDist(p[77], p[83]) / iod,
+    ptDist(p[72], p[80]) / iod,
+    // Ear-line & Jaw Contour (12..15)
+    ptDist(p[1], p[17]) / iod,   // ear-top to ear-top width
+    ptDist(p[12], p[28]) / iod,  // ear-lobe / cheek width
+    ptDist(p[16], p[32]) / iod,  // jaw angle width
+    ptDist(eyeMid, p[0]) / iod,  // eye-midpoint to chin height
+    // Mouth (16..17 — adaptive neutral-only weighting at scan time)
+    ptDist(p[52], p[61]) / iod,
+    ptDist(p[80], p[71]) / iod,
   ].map((v) => Math.round(v * 1000) / 1000);
 }
 
-function adjustCanvas(img, { flip = false, brightness = 1, contrast = 1 }) {
+function adjustCanvas(img, { brightness = 1, contrast = 1 }) {
   const c = createCanvas(img.width, img.height);
   const ctx = c.getContext('2d');
-  if (flip) { ctx.translate(img.width, 0); ctx.scale(-1, 1); }
   ctx.drawImage(img, 0, 0);
   if (brightness !== 1 || contrast !== 1) {
     const id = ctx.getImageData(0, 0, c.width, c.height);
@@ -141,13 +205,14 @@ function adjustCanvas(img, { flip = false, brightness = 1, contrast = 1 }) {
 
 (async () => {
   await faceapi.nets.ssdMobilenetv1.loadFromDisk(MODEL);
-  await faceapi.nets.faceLandmark68Net.loadFromDisk(MODEL);
   const sess = await ort.InferenceSession.create(ARCFACE);
+  const lmSess = await ort.InferenceSession.create(LM106);
 
   const students = JSON.parse(fs.readFileSync(path.join(SEED, 'students.json'), 'utf8'));
   const rooms = JSON.parse(fs.readFileSync(path.join(SEED, 'rooms.json'), 'utf8'));
   const out = [];
   const fullCentroids = [];
+  const wideCentroids = [];
   const upperCentroids = [];
   const geos = [];
   const noPhoto = [];
@@ -157,44 +222,36 @@ function adjustCanvas(img, { flip = false, brightness = 1, contrast = 1 }) {
     const advisor = String(roomInfo.advisor || '').replace(/^ครูที่ปรึกษา\s*/, '').replace(/\s+/g, ' ').trim();
     const png = path.join(__dirname, 'img', s.code + '.png');
     const descs = [];
+    const wideDescs = [];
     const upperDescs = [];
     let geo = null;
     let photo = '';
 
     if (fs.existsSync(png)) {
       const img = await loadImage(png);
-      const variants = [
-        { flip: false, brightness: 1, contrast: 1 },
-        { flip: true, brightness: 1, contrast: 1 },
-        { flip: false, brightness: 0.90, contrast: 1.14 },
-      ];
-      let firstRaw = null;
-      const sumF = new Float32Array(512);
-      for (const v of variants) {
-        const c = adjustCanvas(img, v);
-        const det = await faceapi
-          .detectSingleFace(c, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.3 }))
-          .withFaceLandmarks();
-        if (det) {
-          const emb = await embedArcFace(sess, align112(c, det.landmarks, false));
-          descs.push(encodeVecQ16(emb));
-          for (let j = 0; j < 512; j++) sumF[j] += emb[j];
-          if (!firstRaw) {
-            firstRaw = { c, det };
-            geo = extractUpperFaceGeo(det.landmarks);
-          }
-        }
-      }
-      if (descs.length) {
-        let n = 0; for (let j = 0; j < 512; j++) n += sumF[j] * sumF[j];
-        n = Math.sqrt(n) || 1;
-        for (let j = 0; j < 512; j++) sumF[j] /= n;
-        fullCentroids.push(sumF);
-      }
-      if (firstRaw) {
-        const uEmb = await embedArcFace(sess, align112(firstRaw.c, firstRaw.det.landmarks, true));
-        upperDescs.push(encodeVecQ16(uEmb));
-        upperCentroids.push(uEmb);
+      const baseC = adjustCanvas(img, { brightness: 1, contrast: 1 });
+      const det = await faceapi.detectSingleFace(baseC, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.28 }));
+      if (det) {
+        const pts106 = await detect106(lmSess, baseC, det.box);
+        const pts5 = get5Pts106(pts106);
+        geo = extractAnatomy106(pts106);
+
+        // Channel 1: Canonical Inner-Face 512-d (Flip-TTA + Original + Indoor Contrast)
+        const { tta: fTTA, orig: fOrig } = await embedFlipTTA(sess, baseC, pts5, ARC_DST, false);
+        const indoorC = adjustCanvas(img, { brightness: 0.90, contrast: 1.14 });
+        const fIndoor = await embedArcFace(sess, align112(indoorC, pts5, ARC_DST, { flip: false }));
+        descs.push(encodeVecQ16(fTTA), encodeVecQ16(fOrig), encodeVecQ16(fIndoor));
+        fullCentroids.push(fTTA);
+
+        // Channel 2: Wide Whole-Face + Ear-to-Ear 512-d (0.78x Flip-TTA)
+        const { tta: wTTA } = await embedFlipTTA(sess, baseC, pts5, ARC_WIDE, false);
+        wideDescs.push(encodeVecQ16(wTTA));
+        wideCentroids.push(wTTA);
+
+        // Channel 3: Upper-Face Eye+Eyebrow Masked 512-d (Flip-TTA)
+        const { tta: uTTA } = await embedFlipTTA(sess, baseC, pts5, ARC_DST, true);
+        upperDescs.push(encodeVecQ16(uTTA));
+        upperCentroids.push(uTTA);
       }
       if (geo) geos.push(geo);
       const thumb = fs.readFileSync(path.join(__dirname, 'img', s.code + '_t.jpg')).toString('base64');
@@ -212,40 +269,48 @@ function adjustCanvas(img, { flip = false, brightness = 1, contrast = 1 }) {
       name: `${s.prefix}${s.first} ${s.last}`,
       photo,
       d: descs,
+      w: wideDescs,
       u: upperDescs,
       g: geo,
     });
   }
 
-  // Population means (512-d) for mean-centered ArcFace cosine + geoStats
   const mean512 = (arr) => {
     const m = new Float32Array(512);
     for (const v of arr) for (let i = 0; i < 512; i++) m[i] += v[i] / arr.length;
     return encodeVecQ16(m);
   };
-  const gMu = new Array(6).fill(0), gStd = new Array(6).fill(0);
-  for (const g of geos) for (let i = 0; i < 6; i++) gMu[i] += g[i] / geos.length;
-  for (const g of geos) for (let i = 0; i < 6; i++) gStd[i] += (g[i] - gMu[i]) ** 2 / geos.length;
-  for (let i = 0; i < 6; i++) {
+  const gLen = 18;
+  const gMu = new Array(gLen).fill(0), gStd = new Array(gLen).fill(0);
+  for (const g of geos) for (let i = 0; i < gLen; i++) gMu[i] += g[i] / geos.length;
+  for (const g of geos) for (let i = 0; i < gLen; i++) gStd[i] += (g[i] - gMu[i]) ** 2 / geos.length;
+  for (let i = 0; i < gLen; i++) {
     gMu[i] = Math.round(gMu[i] * 10000) / 10000;
     gStd[i] = Math.round(Math.sqrt(Math.max(1e-5, gStd[i])) * 10000) / 10000;
   }
 
-  // Diagnostic: check pairwise ArcFace separation across ALL 281 students + 13005 specifically!
   const dot = (a, b) => { let s = 0; for (let i = 0; i < 512; i++) s += a[i] * b[i]; return s; };
   const allSims = [];
   for (let i = 0; i < fullCentroids.length; i++) {
-    for (let j = i + 1; j < fullCentroids.length; j++) allSims.push(dot(fullCentroids[i], fullCentroids[j]));
+    for (let j = i + 1; j < fullCentroids.length; j++) {
+      const fSim = dot(fullCentroids[i], fullCentroids[j]);
+      const wSim = dot(wideCentroids[i], wideCentroids[j]);
+      allSims.push(0.68 * fSim + 0.32 * wSim);
+    }
   }
   allSims.sort((a, b) => b - a);
-  console.log('ArcFace 512-d impostor stats (39,340 pairs): max=', allSims[0].toFixed(3), 'p99%=', allSims[Math.floor(allSims.length * 0.01)].toFixed(3), 'median=', allSims[Math.floor(allSims.length * 0.5)].toFixed(3));
+  console.log('DB v6 Multi-Zone (106-pt + Flip-TTA + Ear-Wide) impostor stats:',
+    'max=', allSims[0].toFixed(3),
+    'p99%=', allSims[Math.floor(allSims.length * 0.01)].toFixed(3),
+    'median=', allSims[Math.floor(allSims.length * 0.5)].toFixed(3));
 
   const payload = Buffer.from(JSON.stringify({
     built: new Date().toISOString(),
-    v: 5,
+    v: 6,
     dim: 512,
     enc: 'q16',
     arcMuFull: mean512(fullCentroids),
+    arcMuWide: mean512(wideCentroids),
     arcMuUpper: mean512(upperCentroids),
     geoStats: { mu: gMu, std: gStd },
     students: out,
@@ -257,7 +322,7 @@ function adjustCanvas(img, { flip = false, brightness = 1, contrast = 1 }) {
   const enc = Buffer.concat([cipher.update(payload), cipher.final(), cipher.getAuthTag()]);
   fs.mkdirSync(OUT, { recursive: true });
   fs.writeFileSync(path.join(OUT, 'students.enc.json'), JSON.stringify({
-    v: 5, iter: 150000, salt: salt.toString('base64'), iv: iv.toString('base64'), data: enc.toString('base64'),
+    v: 6, iter: 150000, salt: salt.toString('base64'), iv: iv.toString('base64'), data: enc.toString('base64'),
   }));
-  console.log('DB v5 ArcFace 512-d built! students:', out.length, 'full:', fullCentroids.length, 'upper:', upperCentroids.length, 'noPhoto:', noPhoto.join(',') || 'none');
+  console.log('DB v6 built! students:', out.length, 'full:', fullCentroids.length, 'wide:', wideCentroids.length, 'upper:', upperCentroids.length, 'geo18:', geos.length, 'noPhoto:', noPhoto.join(',') || 'none');
 })();

@@ -366,7 +366,7 @@
             <p class="muted sm">ค่าสูงขึ้น = สแกนติดง่ายขึ้นในที่แสงน้อย · ค่าต่ำลง = เข้มงวดมากขึ้น (ค่าแนะนำ 0.50)</p>
             <label class="switch"><input type="checkbox" id="cfgHighAcc"><span class="switch-ui"></span>โหมดสแกนแม่นยำสูง (SSD MobileNet v1 · รองรับย้อนแสงและระยะไกล)</label>
             <label class="switch"><input type="checkbox" id="cfgAutoLearn"><span class="switch-ui"></span>เรียนรู้มุมใบหน้าจริงอัตโนมัติ (จำแม่นขึ้นทุกครั้งที่ใช้งาน)</label>
-            <label class="switch"><input type="checkbox" id="cfgLandmarks"><span class="switch-ui"></span>แสดงเส้นตรวจจับดวงตาและโครงใบหน้า 68 จุด</label>
+            <label class="switch"><input type="checkbox" id="cfgLandmarks"><span class="switch-ui"></span>แสดงเส้นตรวจจับโครงหน้า 106 จุด (ตา คิ้ว จมูก ปาก แนวหู)</label>
             <label class="switch"><input type="checkbox" id="cfgSound"><span class="switch-ui"></span>เสียงและการสั่นเมื่อสแกนติด</label>
             <label class="switch"><input type="checkbox" id="cfgLite"><span class="switch-ui"></span>โหมดประหยัดพลังงาน (สำหรับมือถือรุ่นเก่า)</label>
           </div>
@@ -390,7 +390,7 @@
       <div id="idle" class="idle">
         <div class="idle-art"><svg><use href="#i-scan"/></svg></div>
         <h3>พร้อมสแกนใบหน้า</h3>
-        <p class="muted">ให้นักเรียนมองตรงที่กล้อง ระบบจะตรวจดวงตาและโครงหน้า 68 จุดอัตโนมัติ หรือพิมพ์ค้นหาชื่อด้านซ้าย</p>
+        <p class="muted">ให้นักเรียนมองตรงที่กล้อง ระบบจะวิเคราะห์โครงหน้า 106 จุด (ตา คิ้ว จมูก ปาก และแนวหู) อัตโนมัติ หรือพิมพ์ค้นหาชื่อด้านซ้าย</p>
       </div>
 
       <div id="studentBox" class="student-box hidden">
