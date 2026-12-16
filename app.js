@@ -525,8 +525,9 @@ let adminSession = null; // { id, name, role }
 const cooldown = new Map();
 let candidate = { code: null, n: 0 };
 let prevDesc = null;
+let prevWideDesc = null;
+let prevUpperDesc = null;
 let prevCenter = null;
-const smoothDesc = new Float32Array(DIM);
 let emptyFrames = 0;
 let arcSess = null;
 let lm106Sess = null;
@@ -536,8 +537,7 @@ let histDate = '';
 let histFilter = 'all';
 let adminStudentFilter = 'all';
 let adminGradeFilter = 'all';
-let lastLiveFace = null; // { desc, upperDesc, geo, photo, ts }
-let injuryMode = false;
+let lastLiveFace = null; // { desc, wideDesc, upperDesc, geo, photo, ts }
 
 /* ---------- 68-point Rigid Upper-Face Geometry + Expression / Mouth / Tilt Analysis ---------- */
 function ptDist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
@@ -970,20 +970,6 @@ function setFaceStatePill(text = '', warn = false) {
   pill.className = `face-state${warn ? ' warn' : ''}`;
 }
 
-$('#btnInjuryMode').addEventListener('click', () => {
-  injuryMode = !injuryMode;
-  $('#btnInjuryMode').classList.toggle('injury-on', injuryMode);
-  prevDesc = null;
-  candidate = { code: null, n: 0 };
-  if (injuryMode) {
-    setFaceStatePill('โหมดผู้ป่วยบาดเจ็บ / ใส่แมสก์ (โฟกัสช่วงตาและบนใบหน้า)', true);
-    toast('เปิดโหมดผู้ป่วยบาดเจ็บ / ใส่แมสก์ — ใช้โครงช่วงบนและดวงตาระบุตัวตน', 'ok');
-  } else {
-    setFaceStatePill('');
-    toast('กลับสู่โหมดสแกนอัตโนมัติปกติ', '');
-  }
-});
-
 $('#btnToggleLandmarks').addEventListener('click', () => {
   cfg.landmarks = !cfg.landmarks;
   saveCfg();
@@ -1104,6 +1090,9 @@ const ARC_DST = [
 ];
 // Wide 0.78x alignment keeping BOTH ears, full eyebrows, hairline, and full jaw/chin inside 112x112
 const ARC_WIDE = ARC_DST.map(([x, y]) => [56 + (x - 56) * 0.78, 54 + (y - 54) * 0.78]);
+// Rigid 3-point upper-face anchors (left pupil, right pupil, nose tip) — 100% invariant to smiling, laughing, talking, masks, or jaw bandages
+const ARC_DST_UPPER = ARC_DST.slice(0, 3);
+const ARC_WIDE_UPPER = ARC_WIDE.slice(0, 3);
 
 const lm106Canvas = document.createElement('canvas');
 lm106Canvas.width = 192;
@@ -1156,11 +1145,26 @@ function get5Pts106(p) {
   ];
 }
 
+function get3Pts106(p) {
+  return [
+    [p[38].x, p[38].y],
+    [p[88].x, p[88].y],
+    [p[86].x, p[86].y],
+  ];
+}
+
 function get5PtsFrom68(lm) {
   const p = lm.positions;
   const le = ptAvg(p.slice(36, 42));
   const re = ptAvg(p.slice(42, 48));
   return [[le.x, le.y], [re.x, re.y], [p[30].x, p[30].y], [p[48].x, p[48].y], [p[54].x, p[54].y]];
+}
+
+function get3PtsFrom68(lm) {
+  const p = lm.positions;
+  const le = ptAvg(p.slice(36, 42));
+  const re = ptAvg(p.slice(42, 48));
+  return [[le.x, le.y], [re.x, re.y], [p[30].x, p[30].y]];
 }
 
 // 18-feature full-face biometric anatomy from InsightFace 106 points:
@@ -1208,17 +1212,20 @@ function analyze106Face(p, expressions) {
   const mouthW = ptDist(p[52], p[61]) || 1;
   const mouthH = ptDist(p[62], p[71]);
   const mar = mouthH / mouthW;
+  const mouthRatio = mouthW / iod;
   const rollRad = Math.atan2(re.y - le.y, re.x - le.x);
   const rollDeg = rollRad * (180 / Math.PI);
   const dLeftEar = ptDist(p[86], p[1]);
   const dRightEar = ptDist(p[86], p[17]);
   const yawRatio = dLeftEar / (dRightEar || 1);
   const frontalScore = Math.max(0.4, 1 - Math.abs(Math.log(Math.max(0.35, Math.min(2.8, yawRatio)))) * 0.7);
-  const smiling = (expressions?.happy || 0) >= 0.45;
-  const painOrDiscomfort = (expressions?.sad || 0) >= 0.45 || (expressions?.fearful || 0) >= 0.4 || (expressions?.disgusted || 0) >= 0.45;
-  const mouthMoving = mar >= 0.24;
-  const squinting = ear >= 0.09 && ear < 0.17;
-  const fullyBlinking = ear < 0.09;
+  // Detect both big open smiles AND subtle closed-lip smiles (mouth widening + lip lift)
+  const smiling = (expressions?.happy || 0) >= 0.28 || (mouthRatio >= 0.89 && mar >= 0.12);
+  const painOrDiscomfort = (expressions?.sad || 0) >= 0.42 || (expressions?.fearful || 0) >= 0.38 || (expressions?.disgusted || 0) >= 0.42;
+  const mouthMoving = mar >= 0.20 || mouthRatio >= 0.94;
+  const squinting = ear >= 0.055 && ear < 0.18;
+  // Never misclassify smiling eyes (Duchenne squint) as a closed-eye blink
+  const fullyBlinking = !smiling && ear < 0.055;
   const tilted = Math.abs(rollDeg) >= 11 && Math.abs(rollDeg) <= 48;
   return {
     ear, mar, rollDeg, yawRatio, frontalScore, tilted,
@@ -1331,12 +1338,29 @@ function cropLiveThumb(srcCanvas, box) {
   } catch { return ''; }
 }
 
+function blendUnitVec(prev, cur, curWeight) {
+  if (!prev || !cur) return cur;
+  const out = new Float32Array(DIM);
+  let n = 0;
+  const pw = 1 - curWeight;
+  for (let i = 0; i < DIM; i++) {
+    const v = cur[i] * curWeight + prev[i] * pw;
+    out[i] = v;
+    n += v * v;
+  }
+  n = Math.sqrt(n) || 1;
+  for (let i = 0; i < DIM; i++) out[i] /= n;
+  return out;
+}
+
 // 18-feature full-face anatomy similarity (Eyes + Eyebrows + Nose + Ear-line/Jaw + adaptive neutral Mouth)
-function geoTraitSimilarity(a, b, includeMouth = true) {
+// Automatically skips eye-opening height [3] when smiling/squinting and mouth [16,17] when smiling/talking/occluded
+function geoTraitSimilarity(a, b, { includeMouth = true, includeEyeHeight = true } = {}) {
   if (!a || !b || a.length !== b.length || a.length < 6) return 0;
   const limit = (a.length === 18 && !includeMouth) ? 16 : a.length;
   let dot = 0, na = 0, nb = 0;
   for (let i = 0; i < limit; i++) {
+    if (a.length === 18 && i === 3 && !includeEyeHeight) continue;
     const mu = geoStats?.mu?.[i] ?? 0;
     const sd = geoStats?.std?.[i] || 0.05;
     const za = (a[i] - mu) / sd;
@@ -1353,6 +1377,19 @@ let maxRawCosBuf = new Float32Array(0);
 let maxCenCosBuf = new Float32Array(0);
 let wideRawCosBuf = new Float32Array(0);
 let wideCenCosBuf = new Float32Array(0);
+let upperRawCosBuf = new Float32Array(0);
+let upperCenCosBuf = new Float32Array(0);
+
+function ensureScoreBufs(N) {
+  if (maxRawCosBuf.length !== N) {
+    maxRawCosBuf = new Float32Array(N);
+    maxCenCosBuf = new Float32Array(N);
+    wideRawCosBuf = new Float32Array(N);
+    wideCenCosBuf = new Float32Array(N);
+    upperRawCosBuf = new Float32Array(N);
+    upperCenCosBuf = new Float32Array(N);
+  }
+}
 
 function scoreChannelVecs(desc512, rawData, cenData, idxArr, mu, rawBuf, cenBuf) {
   rawBuf.fill(-9);
@@ -1378,7 +1415,7 @@ function scoreChannelVecs(desc512, rawData, cenData, idxArr, mu, rawBuf, cenBuf)
   }
 }
 
-function bestMatch(desc512, liveGeo, channel = 'full', includeMouth = true) {
+function bestMatch(desc512, liveGeo, channel = 'full', geoOpts = {}) {
   const isUpper = channel === 'upper';
   const isWide = channel === 'wide';
   const rawData = isUpper ? upperRawData : isWide ? wideRawData : refRawData;
@@ -1391,18 +1428,14 @@ function bestMatch(desc512, liveGeo, channel = 'full', includeMouth = true) {
 
   const N = students.length;
   if (!idxArr.length) return { s: null, cos: -1, cenCos: -1, z: -9, margin: 0, channel };
-  if (maxRawCosBuf.length !== N) {
-    maxRawCosBuf = new Float32Array(N);
-    maxCenCosBuf = new Float32Array(N);
-    wideRawCosBuf = new Float32Array(N);
-    wideCenCosBuf = new Float32Array(N);
-  }
+  ensureScoreBufs(N);
   scoreChannelVecs(desc512, rawData, cenData, idxArr, mu, maxRawCosBuf, maxCenCosBuf);
 
+  const gOpts = { includeMouth: (geoOpts.includeMouth ?? true) && !isUpper, includeEyeHeight: geoOpts.includeEyeHeight ?? true };
   let qSum = 0, qSum2 = 0, qCnt = 0;
   for (let i = 0; i < N; i++) {
     if (!hasVec[i] || maxCenCosBuf[i] < -5) continue;
-    const geoBonus = liveGeo && students[i].g ? geoTraitSimilarity(liveGeo, students[i].g, includeMouth && !isUpper) * 0.024 : 0;
+    const geoBonus = liveGeo && students[i].g ? geoTraitSimilarity(liveGeo, students[i].g, gOpts) * 0.024 : 0;
     const score = maxCenCosBuf[i] + geoBonus;
     maxCenCosBuf[i] = score;
     qSum += score;
@@ -1440,67 +1473,104 @@ function bestMatch(desc512, liveGeo, channel = 'full', includeMouth = true) {
   };
 }
 
-// Multi-Zone Fusion: Canonical Inner-Face (Eyes/Brows/Nose/Mouth 0.68) + Wide Ear-to-Ear Whole-Face (0.32) + 18-pt Anatomy
-function bestFusedMatch(fullVec, wideVec, liveGeo, includeMouth = true) {
-  if (!wideVec || !wideRefStudentIdx.length) return bestMatch(fullVec, liveGeo, 'full', includeMouth);
+// Single Unified 3-Channel Adaptive Fusion:
+// Combines Canonical Inner-Face (Eyes/Brows/Nose/Mouth) + Wide Ear-to-Ear Whole-Face + Rigid 3-pt Upper-Face (Eyes/Brows/Nose) + 18-pt Anatomy
+// Automatically adapts to neutral faces, big smiles, talking, masks, and chin/cheek injuries with ZERO manual mode switching
+function bestUnifiedMatch(fullVec, wideVec, upperVec, liveGeo, { mouthActive = false, lowerOccluded = false, squinting = false } = {}) {
   const N = students.length;
-  if (maxRawCosBuf.length !== N) {
-    maxRawCosBuf = new Float32Array(N);
-    maxCenCosBuf = new Float32Array(N);
-    wideRawCosBuf = new Float32Array(N);
-    wideCenCosBuf = new Float32Array(N);
-  }
-  scoreChannelVecs(fullVec, refRawData, refCenteredData, refStudentIdx, arcMuFull, maxRawCosBuf, maxCenCosBuf);
-  scoreChannelVecs(wideVec, wideRawData, wideCenteredData, wideRefStudentIdx, arcMuWide, wideRawCosBuf, wideCenCosBuf);
+  if (!refStudentIdx.length) return { s: null, cos: -1, cenCos: -1, z: -9, margin: 0, channel: 'unified' };
+  ensureScoreBufs(N);
 
+  const hasW = Boolean(wideVec && wideRefStudentIdx.length);
+  const hasU = Boolean(upperVec && upperRefStudentIdx.length);
+  scoreChannelVecs(fullVec, refRawData, refCenteredData, refStudentIdx, arcMuFull, maxRawCosBuf, maxCenCosBuf);
+  if (hasW) scoreChannelVecs(wideVec, wideRawData, wideCenteredData, wideRefStudentIdx, arcMuWide, wideRawCosBuf, wideCenCosBuf);
+  if (hasU) scoreChannelVecs(upperVec, upperRawData, upperCenteredData, upperRefStudentIdx, arcMuUpper, upperRawCosBuf, upperCenCosBuf);
+
+  const gOpts = { includeMouth: !mouthActive && !lowerOccluded, includeEyeHeight: !squinting };
   let qSumF = 0, qSum2F = 0, qCntF = 0;
   let qSumW = 0, qSum2W = 0, qCntW = 0;
+  let qSumU = 0, qSum2U = 0, qCntU = 0;
   for (let i = 0; i < N; i++) {
+    const geoBonus = liveGeo && students[i].g ? geoTraitSimilarity(liveGeo, students[i].g, gOpts) * 0.024 : 0;
     if (fullHasVec[i] && maxCenCosBuf[i] > -5) {
-      const geoBonus = liveGeo && students[i].g ? geoTraitSimilarity(liveGeo, students[i].g, includeMouth) * 0.024 : 0;
       const sf = maxCenCosBuf[i] + geoBonus;
       maxCenCosBuf[i] = sf;
       qSumF += sf; qSum2F += sf * sf; qCntF++;
     }
-    if (wideHasVec[i] && wideCenCosBuf[i] > -5) {
+    if (hasW && wideHasVec[i] && wideCenCosBuf[i] > -5) {
       const sw = wideCenCosBuf[i];
       qSumW += sw; qSum2W += sw * sw; qCntW++;
     }
+    if (hasU && upperHasVec[i] && upperCenCosBuf[i] > -5) {
+      const su = upperCenCosBuf[i] + geoBonus * 0.85;
+      upperCenCosBuf[i] = su;
+      qSumU += su; qSum2U += su * su; qCntU++;
+    }
   }
-  if (qCntF < 2) return { s: null, cos: -1, cenCos: -1, z: -9, margin: 0, channel: 'fused' };
-  const qMeanF = qSumF / qCntF;
-  const qStdF = Math.sqrt(Math.max(0.0016, qSum2F / qCntF - qMeanF * qMeanF));
+  if (qCntF < 2) return { s: null, cos: -1, cenCos: -1, z: -9, margin: 0, channel: 'unified' };
+  const qMeanF = qSumF / qCntF, qStdF = Math.sqrt(Math.max(0.0016, qSum2F / qCntF - qMeanF * qMeanF));
   const qMeanW = qCntW >= 2 ? qSumW / qCntW : 0;
   const qStdW = qCntW >= 2 ? Math.sqrt(Math.max(0.0016, qSum2W / qCntW - qMeanW * qMeanW)) : 0.1;
+  const qMeanU = qCntU >= 2 ? qSumU / qCntU : 0;
+  const qStdU = qCntU >= 2 ? Math.sqrt(Math.max(0.0016, qSum2U / qCntU - qMeanU * qMeanU)) : 0.1;
+
+  // Expression- and occlusion-adaptive channel weights
+  const wFull = lowerOccluded ? 0.14 : mouthActive ? 0.36 : 0.48;
+  const wWide = lowerOccluded ? 0.22 : mouthActive ? 0.24 : 0.26;
+  const wUpper = lowerOccluded ? 0.64 : mouthActive ? 0.40 : 0.26;
 
   let b1 = { i: -1, z: -99, cos: -1, cenCos: -1 };
   let b2 = { i: -1, z: -99, cos: -1, cenCos: -1 };
+  let u1 = { i: -1, z: -99, cos: -1, cenCos: -1 };
+  let u2 = { i: -1, z: -99, cos: -1, cenCos: -1 };
+
   for (let i = 0; i < N; i++) {
     if (!fullHasVec[i] || maxCenCosBuf[i] < -5) continue;
     const zF = 0.5 * ((maxCenCosBuf[i] - qMeanF) / qStdF + (maxCenCosBuf[i] - fullStuMean[i]) / (fullStuStd[i] || 0.08));
-    let z = zF;
-    let cos = maxRawCosBuf[i];
-    if (wideHasVec[i] && wideCenCosBuf[i] > -5 && qCntW >= 2) {
+    let wSum = wFull;
+    let zSum = wFull * zF;
+    let cSum = wFull * maxRawCosBuf[i];
+    if (hasW && wideHasVec[i] && wideCenCosBuf[i] > -5 && qCntW >= 2) {
       const zW = 0.5 * ((wideCenCosBuf[i] - qMeanW) / qStdW + (wideCenCosBuf[i] - wideStuMean[i]) / (wideStuStd[i] || 0.08));
-      z = 0.68 * zF + 0.32 * zW;
-      cos = 0.68 * maxRawCosBuf[i] + 0.32 * wideRawCosBuf[i];
+      wSum += wWide; zSum += wWide * zW; cSum += wWide * wideRawCosBuf[i];
     }
-    if (z > b1.z) {
-      b2 = b1;
-      b1 = { i, z, cos, cenCos: maxCenCosBuf[i] };
-    } else if (z > b2.z) {
-      b2 = { i, z, cos, cenCos: maxCenCosBuf[i] };
+    if (hasU && upperHasVec[i] && upperCenCosBuf[i] > -5 && qCntU >= 2) {
+      const zU = 0.5 * ((upperCenCosBuf[i] - qMeanU) / qStdU + (upperCenCosBuf[i] - upperStuMean[i]) / (upperStuStd[i] || 0.08));
+      wSum += wUpper; zSum += wUpper * zU; cSum += wUpper * upperRawCosBuf[i];
+      if (zU > u1.z) { u2 = u1; u1 = { i, z: zU, cos: upperRawCosBuf[i], cenCos: upperCenCosBuf[i] }; }
+      else if (zU > u2.z) { u2 = { i, z: zU, cos: upperRawCosBuf[i], cenCos: upperCenCosBuf[i] }; }
     }
+    const z = zSum / wSum;
+    const cos = cSum / wSum;
+    if (z > b1.z) { b2 = b1; b1 = { i, z, cos, cenCos: maxCenCosBuf[i] }; }
+    else if (z > b2.z) { b2 = { i, z, cos, cenCos: maxCenCosBuf[i] }; }
   }
 
-  return {
+  const fused = {
     s: b1.i >= 0 ? students[b1.i] : null,
     cos: b1.cos,
     cenCos: b1.cenCos,
     z: b1.z,
     margin: b1.z - b2.z,
-    channel: 'fused',
+    channel: 'unified',
   };
+  const upperOnly = {
+    s: u1.i >= 0 ? students[u1.i] : null,
+    cos: u1.cos,
+    cenCos: u1.cenCos,
+    z: u1.z,
+    margin: u1.z - u2.z,
+    channel: 'upper',
+  };
+
+  // Automatic self-rescue for heavy masks, bandages, or wide smiles/grimaces without any mode toggle:
+  // If rigid upper-face (eyes/brows/nose) has clearly stronger identity proof than full-face fusion, promote it automatically
+  const upperStrong = upperOnly.s && upperOnly.cos >= 0.42 && upperOnly.z >= 3.85 && upperOnly.margin >= 0.88;
+  if (upperStrong && (lowerOccluded ? upperOnly.z >= fused.z - 0.10 : (upperOnly.z > fused.z + 0.18 || (fused.cos < 0.40 && upperOnly.cos >= fused.cos + 0.06)))) {
+    return upperOnly;
+  }
+  return fused;
 }
 
 function clearOverlay() {
@@ -1674,12 +1744,12 @@ function shouldPauseInference() {
 }
 
 function getDetectorOptions(forceSsd = false) {
-  if (forceSsd || injuryMode || (cfg.highAcc && !cfg.lite)) {
-    return new faceapi.SsdMobilenetv1Options({ minConfidence: injuryMode ? 0.24 : 0.34 });
+  if (forceSsd || (cfg.highAcc && !cfg.lite)) {
+    return new faceapi.SsdMobilenetv1Options({ minConfidence: 0.24 });
   }
   return new faceapi.TinyFaceDetectorOptions({
     inputSize: cfg.lite ? 224 : 320,
-    scoreThreshold: 0.34,
+    scoreThreshold: 0.28,
   });
 }
 
@@ -1706,14 +1776,14 @@ async function analyzeCurrentFrame(forceInstant = false) {
     emptyFrames++;
     prevCenter = null;
     prevDesc = null;
+    prevWideDesc = null;
+    prevUpperDesc = null;
     candidate = { code: null, n: 0 };
     drawFaceOverlay(null);
-    if (!injuryMode) setFaceStatePill('');
+    setFaceStatePill('');
     if (!locked) {
-      setCamStatus('พร้อมสแกน 106 จุด + ArcFace', 'live');
-      $('#camHint').textContent = injuryMode
-        ? 'โหมดผู้ป่วยบาดเจ็บ/แมสก์: ให้เห็นดวงตา คิ้ว และหูชัดเจน'
-        : 'มองตรงที่กล้อง ระบบวิเคราะห์ตา คิ้ว จมูก ปาก และกรอบหน้า/หูอัตโนมัติ';
+      setCamStatus('พร้อมสแกน 106 จุดอัตโนมัติ', 'live');
+      $('#camHint').textContent = 'มองตรงที่กล้อง สแกนอัตโนมัติทั้งหน้าปกติ ยิ้ม ใส่แมสก์ หรือบาดเจ็บ';
     }
     return 'no_face';
   }
@@ -1727,13 +1797,15 @@ async function analyzeCurrentFrame(forceInstant = false) {
   if (sb.width < targetW * 0.11) {
     prevCenter = null;
     prevDesc = null;
-    drawFaceOverlay(fullBox, det.landmarks, scale, 'ขยับเข้ามาใกล้อีกนิด', 'hsl(36 90% 44%)', injuryMode);
+    prevWideDesc = null;
+    prevUpperDesc = null;
+    drawFaceOverlay(fullBox, det.landmarks, scale, 'ขยับเข้ามาใกล้อีกนิด', 'hsl(36 90% 44%)', false);
     $('#camHint').textContent = 'ขยับใบหน้าเข้ามาใกล้กล้องอีกนิด';
     return 'too_far';
   }
 
   const sharp = faceSharpness(scanCtx, sb, targetW, targetH);
-  if (!forceInstant && !injuryMode && sharp < 16) {
+  if (!forceInstant && sharp < 9) {
     drawFaceOverlay(fullBox, det.landmarks, scale, 'นิ่งสักครู่…', 'hsl(36 90% 44%)', false);
     $('#camHint').textContent = 'หยุดนิ่งสักครู่เพื่อให้ภาพชัด';
     return 'blurry';
@@ -1741,12 +1813,13 @@ async function analyzeCurrentFrame(forceInstant = false) {
 
   const pts106 = await detect106FromCanvas(scanCanvas, sb);
   const pts5 = pts106 ? get5Pts106(pts106) : get5PtsFrom68(det.landmarks);
+  const pts3 = pts106 ? get3Pts106(pts106) : get3PtsFrom68(det.landmarks);
   const overlayLm = pts106 || det.landmarks;
   const analysis = pts106
     ? analyze106Face(pts106, det.expressions)
     : analyzeFaceLandmarks(det.landmarks, det.expressions);
 
-  if (analysis?.fullyBlinking && !forceInstant && !injuryMode) {
+  if (analysis?.fullyBlinking && !analysis?.smiling && !forceInstant) {
     drawFaceOverlay(fullBox, overlayLm, scale, 'กำลังตรวจดวงตา…', 'hsl(197 72% 40%)', false);
     return 'blink';
   }
@@ -1755,52 +1828,56 @@ async function analyzeCurrentFrame(forceInstant = false) {
     ? detectLowerFaceOcclusion106(scanCtx, pts106, sb, targetW, targetH)
     : detectLowerFaceOcclusion(scanCtx, det.landmarks, sb, targetW, targetH);
 
-  const mouthActive = Boolean(injuryMode || lowerOccluded || analysis?.smiling || analysis?.mouthMoving);
+  const mouthActive = Boolean(lowerOccluded || analysis?.smiling || analysis?.mouthMoving);
+  const squinting = Boolean(analysis?.squinting || analysis?.smiling || analysis?.painOrDiscomfort);
   const adaptiveTags = [];
-  if (injuryMode) adaptiveTags.push('โหมดบาดเจ็บ/แมสก์');
-  else if (lowerOccluded) adaptiveTags.push('ตรวจพบแมสก์/ปิดปาก');
+  if (lowerOccluded) adaptiveTags.push('ตรวจพบแมสก์/ปิดปาก');
   if (analysis?.smiling) adaptiveTags.push('ยิ้ม');
-  if (analysis?.mouthMoving) adaptiveTags.push('ปากขยับ');
-  if (analysis?.painOrDiscomfort || analysis?.squinting) adaptiveTags.push('หรี่ตา/ไม่สบาย');
+  if (analysis?.mouthMoving && !analysis?.smiling) adaptiveTags.push('ปากขยับ');
+  if (analysis?.painOrDiscomfort) adaptiveTags.push('หรี่ตา/ไม่สบาย');
   if (analysis?.tilted) adaptiveTags.push('ปรับเอียงอัตโนมัติ');
 
-  const needUpperAssist = mouthActive || analysis?.painOrDiscomfort;
   if (adaptiveTags.length) {
-    setFaceStatePill(`106 จุด: ${adaptiveTags.slice(0, 2).join(' · ')}`, injuryMode || lowerOccluded);
+    setFaceStatePill(`106 จุด: ${adaptiveTags.slice(0, 2).join(' · ')}`, lowerOccluded);
   } else if (pts106) {
     setFaceStatePill('106 จุด · ตา คิ้ว จมูก ปาก หู', false);
   } else {
     setFaceStatePill('');
   }
 
-  const raw = await embedArcFaceAligned(scanCanvas, pts5, ARC_DST, { flip: false, maskLower: false });
+  // Use rigid 3-point upper-face alignment (pupils + nose tip) whenever smiling, talking, or lower face is occluded
+  // so stretched mouth corners never shrink or shift the eyes, eyebrows, nose, or ears in ArcFace space
+  const fullPts = mouthActive ? pts3 : pts5;
+  const fullDst = mouthActive ? ARC_DST_UPPER : ARC_DST;
+  const wideDst = mouthActive ? ARC_WIDE_UPPER : ARC_WIDE;
+
+  const raw = await embedArcFaceAligned(scanCanvas, fullPts, fullDst, { flip: false, maskLower: false });
   if (!raw) return 'no_embed';
 
   const cx = sb.x + sb.width / 2;
   const cy = sb.y + sb.height / 2;
-  const qWeight = Math.max(0.48, Math.min(0.80, (Math.min(sharp, 85) / 85) * (analysis?.frontalScore || 0.85)));
-  let query = raw;
-  if (!forceInstant && prevDesc && prevCenter && Math.hypot(cx - prevCenter.x, cy - prevCenter.y) < targetW * 0.18) {
-    let n = 0;
-    for (let i = 0; i < DIM; i++) {
-      const v = raw[i] * qWeight + prevDesc[i] * (1 - qWeight);
-      smoothDesc[i] = v;
-      n += v * v;
-    }
-    n = Math.sqrt(n) || 1;
-    for (let i = 0; i < DIM; i++) smoothDesc[i] /= n;
-    query = smoothDesc;
+  const sameFacePos = !forceInstant && prevCenter && Math.hypot(cx - prevCenter.x, cy - prevCenter.y) < targetW * 0.20;
+  if (!sameFacePos) {
+    prevDesc = null;
+    prevWideDesc = null;
+    prevUpperDesc = null;
   }
+  const qWeight = Math.max(0.45, Math.min(0.78, (Math.min(sharp, 80) / 80) * (analysis?.frontalScore || 0.85)));
+  let query = sameFacePos && prevDesc ? blendUnitVec(prevDesc, raw, qWeight) : raw;
   prevDesc = Float32Array.from(query);
   prevCenter = { x: cx, y: cy };
 
-  let best = bestMatch(query, analysis?.geo || null, 'full', !mouthActive);
+  const geoOpts = { includeMouth: !mouthActive, includeEyeHeight: !squinting };
+  let best = bestMatch(query, analysis?.geo || null, 'full', geoOpts);
   let liveWideVec = null;
   let liveUpperVec = null;
 
-  const isLandslide = !injuryMode && !lowerOccluded && best.s && best.cos >= 0.62 && best.z >= 5.3 && best.margin >= 1.9;
-  if (!isLandslide && !injuryMode && !lowerOccluded && (forceInstant || best.cos >= 0.30)) {
-    const rawFlip = await embedArcFaceAligned(scanCanvas, pts5, ARC_DST, { flip: true, maskLower: false });
+  // Stage 1 Fast-Path: lock immediately on clean neutral landslide matches
+  const isLandslide = !lowerOccluded && !mouthActive && best.s && best.cos >= 0.60 && best.z >= 5.1 && best.margin >= 1.8;
+
+  // Stage 2 Unified 3-Channel Engine: automatically runs for EVERY smile, mask, bandage, tilt, dim light, or close match
+  if (!isLandslide && (forceInstant || lowerOccluded || mouthActive || best.cos >= 0.24)) {
+    const rawFlip = await embedArcFaceAligned(scanCanvas, fullPts, fullDst, { flip: true, maskLower: false });
     let fTTA = query;
     if (rawFlip) {
       fTTA = new Float32Array(DIM);
@@ -1809,25 +1886,34 @@ async function analyzeCurrentFrame(forceInstant = false) {
       n = Math.sqrt(n) || 1;
       for (let i = 0; i < DIM; i++) fTTA[i] /= n;
     }
-    const wVec = wideRefStudentIdx.length
-      ? await embedArcFaceAligned(scanCanvas, pts5, ARC_WIDE, { flip: false, maskLower: false })
-      : null;
-    if (wVec) liveWideVec = encodeVecQ16(wVec);
-    const fused = bestFusedMatch(fTTA, wVec, analysis?.geo || null, !mouthActive);
-    if (fused.s && (fused.z >= best.z - 0.15 || forceInstant)) {
-      best = fused;
-      query = fTTA;
-    }
-  }
 
-  if (upperRefStudentIdx.length && (injuryMode || lowerOccluded || (needUpperAssist && best.cos < 0.50) || (forceInstant && best.cos < 0.46))) {
-    const uVec = await embedArcFaceFlipTTA(scanCanvas, pts5, ARC_DST, true);
+    let wVec = wideRefStudentIdx.length
+      ? await embedArcFaceAligned(scanCanvas, fullPts, wideDst, { flip: false, maskLower: false })
+      : null;
+    if (wVec) {
+      if (sameFacePos && prevWideDesc) wVec = blendUnitVec(prevWideDesc, wVec, qWeight);
+      prevWideDesc = Float32Array.from(wVec);
+      liveWideVec = encodeVecQ16(wVec);
+    }
+
+    // Rigid 3-point Upper-Face (eyes + brows + nose bridge): always immune to smiling, talking, masks, and chin/mouth injuries
+    let uVec = upperRefStudentIdx.length
+      ? await embedArcFaceFlipTTA(scanCanvas, pts3, ARC_DST_UPPER, true)
+      : null;
     if (uVec) {
+      if (sameFacePos && prevUpperDesc) uVec = blendUnitVec(prevUpperDesc, uVec, qWeight);
+      prevUpperDesc = Float32Array.from(uVec);
       liveUpperVec = encodeVecQ16(uVec);
-      const upperMatch = bestMatch(uVec, analysis?.geo || null, 'upper', false);
-      if (upperMatch.s && (injuryMode || lowerOccluded || upperMatch.z > best.z + 0.35)) {
-        best = upperMatch;
-      }
+    }
+
+    const unified = bestUnifiedMatch(fTTA, wVec, uVec, analysis?.geo || null, {
+      mouthActive,
+      lowerOccluded,
+      squinting,
+    });
+    if (unified.s && (lowerOccluded || mouthActive || unified.z >= best.z - 0.15 || forceInstant)) {
+      best = unified;
+      query = fTTA;
     }
   }
 
@@ -1842,19 +1928,19 @@ async function analyzeCurrentFrame(forceInstant = false) {
 
   const ease = (cfg.thr - 0.50);
   const isUpper = best.channel === 'upper';
-  const isFused = best.channel === 'fused';
-  const minCos = Math.max(0.32, (isUpper ? 0.39 : isFused ? 0.40 : 0.42) - ease * 0.55 - (forceInstant ? 0.02 : 0));
-  const minZ = Math.max(3.2, (isUpper ? 3.70 : 3.80) - ease * 3.0 - (forceInstant ? 0.15 : 0));
-  const minMargin = Math.max(0.60, (isUpper ? 0.80 : 0.88) - ease * 1.5);
+  const isUnified = best.channel === 'unified';
+  const minCos = Math.max(0.30, (isUnified ? 0.38 : isUpper ? 0.39 : 0.41) - ease * 0.55 - (forceInstant ? 0.02 : 0));
+  const minZ = Math.max(3.1, (isUnified ? 3.65 : isUpper ? 3.70 : 3.75) - ease * 3.0 - (forceInstant ? 0.15 : 0));
+  const minMargin = Math.max(0.58, (isUnified ? 0.80 : isUpper ? 0.82 : 0.85) - ease * 1.5);
 
-  const veryStrong = best.s && best.cos >= 0.54 && best.z >= 4.7 && best.margin >= 1.35;
+  const veryStrong = best.s && best.cos >= 0.52 && best.z >= 4.6 && best.margin >= 1.25;
   const verified = best.s && best.cos >= minCos && best.z >= minZ && best.margin >= minMargin;
-  const ambiguous = best.s && best.cos >= 0.35 && best.z >= 3.2 && !verified;
+  const ambiguous = best.s && best.cos >= 0.33 && best.z >= 3.0 && !verified;
 
   if (veryStrong || verified) {
-    const conf = Math.round(Math.max(64, Math.min(99, 54 + best.cos * 46)));
-    const modeNote = isUpper ? ' (106 จุด · ช่วงตา/คิ้ว)' : isFused ? ' (106 จุด · ทั้งหน้า+หู)' : ' (106 จุด · ArcFace)';
-    drawFaceOverlay(fullBox, overlayLm, scale, `${best.s._short} · ${conf}%`, 'hsl(150 62% 32%)', isUpper);
+    const conf = Math.round(Math.max(66, Math.min(99, 55 + best.cos * 45)));
+    const modeNote = isUpper ? ' (106 จุด · ช่วงตา/คิ้ว)' : isUnified ? ' (106 จุด · ทั้งหน้า+หู)' : ' (106 จุด · ArcFace)';
+    drawFaceOverlay(fullBox, overlayLm, scale, `${best.s._short} · ${conf}%`, 'hsl(150 62% 32%)', isUpper || lowerOccluded);
     $('#camHint').textContent = `ยืนยันตัวตนตรงกับ ${best.s.name}${modeNote}`;
 
     if (candidate.code === best.s.code) candidate.n++;
@@ -1863,7 +1949,7 @@ async function analyzeCurrentFrame(forceInstant = false) {
     const cool = forceInstant ? 0 : (cooldown.get(best.s.code) || 0);
     const needed = (veryStrong || forceInstant) ? 1 : 2;
     if (candidate.n >= needed && !locked && Date.now() > cool) {
-      const methodLabel = isUpper ? 'สแกน 106 จุด (ช่วงตา/คิ้ว)' : isFused ? 'สแกน 106 จุด (ทั้งหน้า+หู)' : 'สแกน 106 จุด + ArcFace';
+      const methodLabel = isUpper ? 'สแกน 106 จุด (ช่วงตา/คิ้ว)' : isUnified ? 'สแกน 106 จุด (ทั้งหน้า+หู)' : 'สแกน 106 จุด + ArcFace';
       selectStudent(best.s, { method: methodLabel, confidence: conf, liveDesc: lastLiveFace });
       feedback(true);
       return 'matched';
@@ -1873,14 +1959,14 @@ async function analyzeCurrentFrame(forceInstant = false) {
 
   candidate = { code: null, n: 0 };
   if (ambiguous) {
-    drawFaceOverlay(fullBox, overlayLm, scale, 'กำลังแยกจุดเด่น 106 จุด…', 'hsl(36 90% 44%)', isUpper);
+    drawFaceOverlay(fullBox, overlayLm, scale, 'กำลังแยกจุดเด่น 106 จุด…', 'hsl(36 90% 44%)', isUpper || lowerOccluded);
     if (!locked) {
       $('#camHint').textContent = 'ขยับเข้าใกล้และมองตรงอีกนิดเพื่อยืนยันตัวตน';
     }
     return 'ambiguous';
   }
 
-  drawFaceOverlay(fullBox, overlayLm, scale, 'ไม่พบในฐานข้อมูล', 'hsl(0 68% 48%)', injuryMode || lowerOccluded);
+  drawFaceOverlay(fullBox, overlayLm, scale, 'ไม่พบในฐานข้อมูล', 'hsl(0 68% 48%)', lowerOccluded);
   if (!locked) {
     if (isStudentMode()) {
       $('#camHint').textContent = 'ไม่พบใบหน้าในระบบ กรุณามองตรงที่กล้องอีกครั้ง หรือแจ้งคุณครูห้องพยาบาล';
@@ -3425,7 +3511,7 @@ function updateEnrollUI() {
   $('#enrollPhoto').src = enrollPhotoData || AVATAR_FALLBACK;
   const tags = [];
   if (enrollWideDescriptors.length) tags.push('เต็มหน้า+แนวหู');
-  if (enrollUpperDescriptors.length) tags.push('โหมดบาดเจ็บ/แมสก์');
+  if (enrollUpperDescriptors.length) tags.push('รองรับยิ้ม/แมสก์/บาดเจ็บ');
   $('#enrollCount').textContent = enrollDescriptors.length
     ? `มีตัวอย่างใบหน้าแล้ว ${enrollDescriptors.length} มุม${tags.length ? ' · ' + tags.join(' + ') : ''}`
     : 'ยังไม่มีตัวอย่างใบหน้า';
@@ -3532,11 +3618,12 @@ async function extractFaceFromSource(sourceEl, srcW, srcH) {
   const b = det.detection.box;
   const pts106 = await detect106FromCanvas(c, b);
   const pts5 = pts106 ? get5Pts106(pts106) : get5PtsFrom68(det.landmarks);
+  const pts3 = pts106 ? get3Pts106(pts106) : get3PtsFrom68(det.landmarks);
 
   const fullVec = await embedArcFaceFlipTTA(c, pts5, ARC_DST, false);
   if (!fullVec) return null;
   const wideVec = await embedArcFaceFlipTTA(c, pts5, ARC_WIDE, false);
-  const upperVec = await embedArcFaceFlipTTA(c, pts5, ARC_DST, true);
+  const upperVec = await embedArcFaceFlipTTA(c, pts3, ARC_DST_UPPER, true);
 
   const side = Math.max(b.width, b.height) * 1.45;
   const sx = Math.max(0, Math.min(c.width - side, b.x + b.width / 2 - side / 2));

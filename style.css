@@ -200,7 +200,6 @@ input[type=search]::-webkit-search-cancel-button { -webkit-appearance: none; }
 .cam-btns { display: flex; gap: 6px; flex: none; }
 .glass-btn { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 12px; border: 1px solid hsl(0 0% 100% / .18); background: hsl(204 30% 8% / .46); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); color: #fff; transition: background .15s, border-color .15s; }
 .glass-btn.on { background: hsl(173 70% 30% / .84); border-color: hsl(170 70% 65% / .7); }
-.glass-btn.injury-on { background: hsl(34 88% 42% / .92); border-color: hsl(42 95% 75% / .85); }
 .glass-btn .ic { width: 18px; height: 18px; }
 .cam-hint { position: absolute; left: 12px; bottom: 12px; padding: 7px 13px; border-radius: 99px; background: hsl(204 30% 8% / .62); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); color: #fff; font-size: 13px; max-width: calc(100% - 146px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: opacity .25s; }
 .cam.dim .cam-hint, .cam.paused .cam-hint { opacity: 0; }

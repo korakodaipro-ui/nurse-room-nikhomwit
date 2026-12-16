@@ -1,4 +1,4 @@
-const CACHE = 'nurse-room-v17';
+const CACHE = 'nurse-room-v18';
 const PRECACHE = [
   './',
   './index.html',
