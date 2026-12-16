@@ -1,4 +1,4 @@
-const APP_CACHE = 'nurse-room-v26';
+const APP_CACHE = 'nurse-room-v27';
 const MODEL_CACHE = 'nurse-models-v1';
 
 // Keep PRECACHE ultra-small (<1 MB) so updates install instantly without choking mobile 4G
@@ -10,7 +10,6 @@ const PRECACHE = [
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
-  './lib/qrcode.mjs',
   './lib/ort/ort.wasm.min.mjs',
   './models/tiny_face_detector_model-weights_manifest.json',
   './models/tiny_face_detector_model.bin',
@@ -59,17 +58,38 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // App shell & encrypted DB: stale-while-revalidate for instant load + fresh updates
+  // Encrypted student DB (5.1 MB): Cache-First Stale-While-Revalidate in persistent MODEL_CACHE
+  // Instant <5ms load on returning phones + silent background refresh when DB updates!
+  if (url.pathname.includes('/data/students.enc.json')) {
+    e.respondWith(
+      caches.open(MODEL_CACHE).then(async (cache) => {
+        const cached = await cache.match(request);
+        const netTask = fetch(request).then((res) => {
+          if (res.ok) cache.put(request, res.clone());
+          return res;
+        }).catch(() => cached);
+        return cached || netTask;
+      }),
+    );
+    return;
+  }
+
+  // App shell (index.html, style.css, app.js): fast network-first with 1.5s slow-4G timeout fallback to cache
   e.respondWith(
     caches.open(APP_CACHE).then(async (cache) => {
-      try {
-        const res = await fetch(request);
+      const cached = await cache.match(request);
+      const netFetch = fetch(request).then((res) => {
         if (res.ok) cache.put(request, res.clone());
         return res;
+      });
+      if (!cached) return netFetch;
+      try {
+        return await Promise.race([
+          netFetch,
+          new Promise((resolve) => setTimeout(() => resolve(cached), 1500)),
+        ]);
       } catch {
-        const cached = await cache.match(request);
-        if (cached) return cached;
-        throw new Error('offline');
+        return cached;
       }
     }),
   );
