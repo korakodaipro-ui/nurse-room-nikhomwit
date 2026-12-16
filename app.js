@@ -1,4 +1,9 @@
 import * as faceapi from './lib/face-api.esm.js';
+import * as ort from './lib/ort/ort.wasm.min.mjs';
+
+ort.env.wasm.wasmPaths = new URL('./lib/ort/', window.location.href).href;
+ort.env.wasm.numThreads = 1;
+ort.env.wasm.simd = true;
 
 /* ---------- PWA service worker ---------- */
 if ('serviceWorker' in navigator) {
@@ -180,74 +185,97 @@ function saveRecords(recs) {
   LS.set('nr_records_v2', recs.slice(0, 1000));
 }
 
-/* ---------- Student DB (encrypted base + admin overrides) ---------- */
+/* ---------- Student DB (InsightFace ArcFace 512-d + admin overrides) ---------- */
+const DIM = 512;
 let baseStudents = [];
-let zcaFull = null;  // { mu: Float32Array(128), W: Float32Array(128*128) }
-let zcaUpper = null; // { mu: Float32Array(128), W: Float32Array(128*128) }
-let geoStats = null; // { mu: number[6], std: number[6] }
+let arcMuFull = null;  // Float32Array(512)
+let arcMuUpper = null; // Float32Array(512)
+let geoStats = null;   // { mu: number[6], std: number[6] }
 let students = [];
 let byCode = new Map();
-let refData = new Float32Array(0);
-let refZcaData = new Float32Array(0);
+let refRawData = new Float32Array(0);
+let refCenteredData = new Float32Array(0);
 let refStudentIdx = new Int32Array(0);
-let upperRefData = new Float32Array(0);
-let upperZcaData = new Float32Array(0);
+let upperRawData = new Float32Array(0);
+let upperCenteredData = new Float32Array(0);
 let upperRefStudentIdx = new Int32Array(0);
-// Per-student T-Norm impostor baseline (mean & std of similarity against other 280 students)
 let fullStuMean = new Float32Array(0), fullStuStd = new Float32Array(0);
 let upperStuMean = new Float32Array(0), upperStuStd = new Float32Array(0);
-// Per-student whitened centroids + distinctive trait weight mask (emphasizing each person's unique features)
-let fullCentroidsZ = new Float32Array(0), upperCentroidsZ = new Float32Array(0);
+let fullCentroids = new Float32Array(0), upperCentroids = new Float32Array(0);
 let fullHasVec = new Uint8Array(0), upperHasVec = new Uint8Array(0);
-let minSqBuf = new Float32Array(0);
 
-function applyZCA(vec, model) {
-  const out = new Float32Array(128);
-  if (!model) {
+function decodeVec512(v, normalize = true) {
+  if (!v) return null;
+  if (typeof v === 'string') {
+    const bin = atob(v);
+    if (bin.length !== DIM * 2) return null;
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const i16 = new Int16Array(u8.buffer);
+    const out = new Float32Array(DIM);
     let n = 0;
-    for (let i = 0; i < 128; i++) { out[i] = vec[i]; n += vec[i] * vec[i]; }
-    n = Math.sqrt(n) || 1;
-    for (let i = 0; i < 128; i++) out[i] /= n;
+    for (let i = 0; i < DIM; i++) { const x = i16[i] / 30000; out[i] = x; n += x * x; }
+    if (normalize) {
+      n = Math.sqrt(n) || 1;
+      for (let i = 0; i < DIM; i++) out[i] /= n;
+    }
     return out;
   }
-  const { mu, W } = model;
-  const centered = new Float32Array(128);
-  for (let j = 0; j < 128; j++) centered[j] = vec[j] - mu[j];
-  let norm = 0;
-  for (let i = 0; i < 128; i++) {
-    const row = i * 128;
-    let s = 0;
-    for (let j = 0; j < 128; j += 4) {
-      s += W[row + j] * centered[j]
-        + W[row + j + 1] * centered[j + 1]
-        + W[row + j + 2] * centered[j + 2]
-        + W[row + j + 3] * centered[j + 3];
+  if ((Array.isArray(v) || v instanceof Float32Array) && v.length === DIM) {
+    const out = Float32Array.from(v);
+    if (normalize) {
+      let n = 0;
+      for (let i = 0; i < DIM; i++) n += out[i] * out[i];
+      n = Math.sqrt(n) || 1;
+      for (let i = 0; i < DIM; i++) out[i] /= n;
     }
-    out[i] = s;
-    norm += s * s;
+    return out;
   }
-  norm = Math.sqrt(norm) || 1;
-  for (let i = 0; i < 128; i++) out[i] /= norm;
+  return null;
+}
+
+function encodeVecQ16(vec) {
+  const i16 = new Int16Array(DIM);
+  for (let i = 0; i < DIM; i++) {
+    const v = Math.round(vec[i] * 30000);
+    i16[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+  }
+  const u8 = new Uint8Array(i16.buffer);
+  let bin = '';
+  for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+  return btoa(bin);
+}
+
+function centerVec512(vec, mu) {
+  const out = new Float32Array(DIM);
+  let n = 0;
+  if (mu) {
+    for (let i = 0; i < DIM; i++) { const x = vec[i] - mu[i]; out[i] = x; n += x * x; }
+  } else {
+    for (let i = 0; i < DIM; i++) { const x = vec[i]; out[i] = x; n += x * x; }
+  }
+  n = Math.sqrt(n) || 1;
+  for (let i = 0; i < DIM; i++) out[i] /= n;
   return out;
 }
 
 function computeCohortTNorm(centroids, hasVec, count) {
   const mean = new Float32Array(count);
   const std = new Float32Array(count);
-  std.fill(0.12);
+  std.fill(0.08);
   const active = [];
   for (let i = 0; i < count; i++) if (hasVec[i]) active.push(i);
   if (active.length < 3) return { mean, std };
 
   for (let a = 0; a < active.length; a++) {
     const i = active[a];
-    const bi = i * 128;
+    const bi = i * DIM;
     let s = 0, s2 = 0, n = 0;
     for (let b = 0; b < active.length; b++) {
       if (a === b) continue;
-      const bj = active[b] * 128;
+      const bj = active[b] * DIM;
       let dot = 0;
-      for (let k = 0; k < 128; k += 4) {
+      for (let k = 0; k < DIM; k += 4) {
         dot += centroids[bi + k] * centroids[bj + k]
           + centroids[bi + k + 1] * centroids[bj + k + 1]
           + centroids[bi + k + 2] * centroids[bj + k + 2]
@@ -259,7 +287,7 @@ function computeCohortTNorm(centroids, hasVec, count) {
     }
     const m = s / n;
     mean[i] = m;
-    std[i] = Math.sqrt(Math.max(0.0025, s2 / n - m * m));
+    std[i] = Math.sqrt(Math.max(0.0016, s2 / n - m * m));
   }
   return { mean, std };
 }
@@ -271,6 +299,11 @@ function normalizeRoom(r) {
   if (r == null || r === '') return '';
   const s = String(r).trim();
   return /^\d+$/.test(s) ? `ม.6/${s}` : s;
+}
+
+function filterValid512(list) {
+  if (!Array.isArray(list)) return [];
+  return list.filter((v) => decodeVec512(v) !== null);
 }
 
 function rebuildStudentIndex() {
@@ -287,8 +320,8 @@ function rebuildStudentIndex() {
       allergy: s.allergy || '',
       chronic: s.chronic || '',
       phone: s.phone || '',
-      d: Array.isArray(s.d) ? s.d : [],
-      u: Array.isArray(s.u) ? s.u : [],
+      d: filterValid512(s.d),
+      u: filterValid512(s.u),
       g: Array.isArray(s.g) ? s.g : null,
       custom: false,
     });
@@ -300,6 +333,8 @@ function rebuildStudentIndex() {
       continue;
     }
     const prev = merged.get(code) || {};
+    const ovD = filterValid512(ov.d);
+    const ovU = filterValid512(ov.u);
     merged.set(code, {
       ...prev,
       ...ov,
@@ -310,8 +345,9 @@ function rebuildStudentIndex() {
       chronic: ov.chronic ?? prev.chronic ?? '',
       phone: ov.phone ?? prev.phone ?? '',
       photo: ov.photo || prev.photo || '',
-      d: Array.isArray(ov.d) ? ov.d : (prev.d || []),
-      u: Array.isArray(ov.u) ? ov.u : (prev.u || []),
+      // Keep base ArcFace 512-d vectors if an older custom override only had legacy 128-d vectors
+      d: ovD.length ? ovD : (prev.d || []),
+      u: ovU.length ? ovU : (prev.u || []),
       g: ov.g !== undefined ? ov.g : (prev.g || null),
       custom: true,
       base: Boolean(prev.code),
@@ -337,66 +373,67 @@ function rebuildStudentIndex() {
   }
 
   const N = students.length;
-  refData = new Float32Array(totalVecs * 128);
-  refZcaData = new Float32Array(totalVecs * 128);
+  refRawData = new Float32Array(totalVecs * DIM);
+  refCenteredData = new Float32Array(totalVecs * DIM);
   refStudentIdx = new Int32Array(totalVecs);
-  upperRefData = new Float32Array(totalUpper * 128);
-  upperZcaData = new Float32Array(totalUpper * 128);
+  upperRawData = new Float32Array(totalUpper * DIM);
+  upperCenteredData = new Float32Array(totalUpper * DIM);
   upperRefStudentIdx = new Int32Array(totalUpper);
-  fullCentroidsZ = new Float32Array(N * 128);
-  upperCentroidsZ = new Float32Array(N * 128);
+  fullCentroids = new Float32Array(N * DIM);
+  upperCentroids = new Float32Array(N * DIM);
   fullHasVec = new Uint8Array(N);
   upperHasVec = new Uint8Array(N);
-  minSqBuf = new Float32Array(N);
 
   let k = 0, uk = 0;
   for (let i = 0; i < N; i++) {
-    const fSum = new Float32Array(128);
+    const fSum = new Float32Array(DIM);
     let fCnt = 0;
-    for (const vec of students[i].d) {
-      if (vec && vec.length === 128) {
-        refData.set(vec, k * 128);
-        const z = applyZCA(vec, zcaFull);
-        refZcaData.set(z, k * 128);
-        for (let j = 0; j < 128; j++) fSum[j] += z[j];
+    for (const rawV of students[i].d) {
+      const vec = decodeVec512(rawV);
+      if (vec) {
+        refRawData.set(vec, k * DIM);
+        const cv = centerVec512(vec, arcMuFull);
+        refCenteredData.set(cv, k * DIM);
+        for (let j = 0; j < DIM; j++) fSum[j] += cv[j];
         refStudentIdx[k] = i;
         k++; fCnt++;
       }
     }
     if (fCnt) {
       let n = 0;
-      for (let j = 0; j < 128; j++) n += fSum[j] * fSum[j];
+      for (let j = 0; j < DIM; j++) n += fSum[j] * fSum[j];
       n = Math.sqrt(n) || 1;
-      for (let j = 0; j < 128; j++) fullCentroidsZ[i * 128 + j] = fSum[j] / n;
+      for (let j = 0; j < DIM; j++) fullCentroids[i * DIM + j] = fSum[j] / n;
       fullHasVec[i] = 1;
     }
 
-    const uSum = new Float32Array(128);
+    const uSum = new Float32Array(DIM);
     let uCnt = 0;
-    for (const vec of students[i].u) {
-      if (vec && vec.length === 128) {
-        upperRefData.set(vec, uk * 128);
-        const z = applyZCA(vec, zcaUpper);
-        upperZcaData.set(z, uk * 128);
-        for (let j = 0; j < 128; j++) uSum[j] += z[j];
+    for (const rawV of students[i].u) {
+      const vec = decodeVec512(rawV);
+      if (vec) {
+        upperRawData.set(vec, uk * DIM);
+        const cv = centerVec512(vec, arcMuUpper);
+        upperCenteredData.set(cv, uk * DIM);
+        for (let j = 0; j < DIM; j++) uSum[j] += cv[j];
         upperRefStudentIdx[uk] = i;
         uk++; uCnt++;
       }
     }
     if (uCnt) {
       let n = 0;
-      for (let j = 0; j < 128; j++) n += uSum[j] * uSum[j];
+      for (let j = 0; j < DIM; j++) n += uSum[j] * uSum[j];
       n = Math.sqrt(n) || 1;
-      for (let j = 0; j < 128; j++) upperCentroidsZ[i * 128 + j] = uSum[j] / n;
+      for (let j = 0; j < DIM; j++) upperCentroids[i * DIM + j] = uSum[j] / n;
       upperHasVec[i] = 1;
     }
   }
   refStudentIdx = refStudentIdx.subarray(0, k);
   upperRefStudentIdx = upperRefStudentIdx.subarray(0, uk);
 
-  const ft = computeCohortTNorm(fullCentroidsZ, fullHasVec, N);
+  const ft = computeCohortTNorm(fullCentroids, fullHasVec, N);
   fullStuMean = ft.mean; fullStuStd = ft.std;
-  const ut = computeCohortTNorm(upperCentroidsZ, upperHasVec, N);
+  const ut = computeCohortTNorm(upperCentroids, upperHasVec, N);
   upperStuMean = ut.mean; upperStuStd = ut.std;
 }
 
@@ -415,8 +452,9 @@ const cooldown = new Map();
 let candidate = { code: null, n: 0 };
 let prevDesc = null;
 let prevCenter = null;
-const smoothDesc = new Float32Array(128);
+const smoothDesc = new Float32Array(DIM);
 let emptyFrames = 0;
+let arcSess = null;
 
 let histRange = 'today';
 let histDate = '';
@@ -507,7 +545,7 @@ function geoDistance(a, b) {
   return Math.sqrt(sum);
 }
 
-/* ---------- Preload SSD + Tiny + 68-pt Landmark + Expression + Recognition ---------- */
+/* ---------- Preload SSD + Tiny + 68-pt Landmark + Expression + InsightFace ArcFace 512-d ---------- */
 let modelsPromise = null;
 function preloadModels() {
   if (!modelsPromise) {
@@ -516,7 +554,7 @@ function preloadModels() {
       faceapi.nets.tinyFaceDetector.loadFromUri('models'),
       faceapi.nets.faceLandmark68Net.loadFromUri('models'),
       faceapi.nets.faceExpressionNet.loadFromUri('models'),
-      faceapi.nets.faceRecognitionNet.loadFromUri('models'),
+      ort.InferenceSession.create(new URL('./models/w600k_mbf.onnx', window.location.href).href, { executionProviders: ['wasm'] }).then((s) => { arcSess = s; }),
     ]).then(() => {
       modelsReady = true;
       const warm = () => {
@@ -562,8 +600,8 @@ async function unlock(pin, remember) {
   try {
     const db = await decryptDb(pin);
     baseStudents = db.students || [];
-    zcaFull = db.zcaFull ? { mu: Float32Array.from(db.zcaFull.mu), W: Float32Array.from(db.zcaFull.W) } : null;
-    zcaUpper = db.zcaUpper ? { mu: Float32Array.from(db.zcaUpper.mu), W: Float32Array.from(db.zcaUpper.W) } : null;
+    arcMuFull = db.arcMuFull ? decodeVec512(db.arcMuFull, false) : null;
+    arcMuUpper = db.arcMuUpper ? decodeVec512(db.arcMuUpper, false) : null;
     geoStats = db.geoStats || null;
     rebuildStudentIndex();
     if (remember) localStorage.setItem('nr_pin', pin);
@@ -862,41 +900,73 @@ function detectLowerFaceOcclusion(ctx, lm, box, maxW, maxH) {
   } catch { return false; }
 }
 
-// Neutralize lower face below nose tip to match enrolled upper-face/mask vectors cleanly
-const upperCanvas = document.createElement('canvas');
-const upperCtx = upperCanvas.getContext('2d', { willReadFrequently: true });
-async function extractUpperFaceDescriptor(srcCanvas, lm, box) {
-  upperCanvas.width = srcCanvas.width;
-  upperCanvas.height = srcCanvas.height;
-  upperCtx.drawImage(srcCanvas, 0, 0);
+// Official InsightFace ArcFace 112x112 5-point canonical alignment targets
+const ARC_DST = [
+  [38.2946, 51.6963],
+  [73.5318, 51.5014],
+  [56.0252, 71.7366],
+  [41.5493, 92.3655],
+  [70.7299, 92.2041],
+];
+const arcAlignCanvas = document.createElement('canvas');
+arcAlignCanvas.width = 112;
+arcAlignCanvas.height = 112;
+const arcAlignCtx = arcAlignCanvas.getContext('2d', { willReadFrequently: true });
+const arcTensorBuf = new Float32Array(3 * 112 * 112);
+
+function get5PtsFrom68(lm) {
   const p = lm.positions;
-  const maskY = Math.round(p[30].y - (p[30].y - p[29].y) * 0.2);
-  const maskX = Math.max(0, Math.round(box.x - box.width * 0.08));
-  const maskW = Math.min(upperCanvas.width - maskX, Math.round(box.width * 1.16));
-  const maskH = Math.min(upperCanvas.height - maskY, Math.round(box.y + box.height - maskY + box.height * 0.14));
-  upperCtx.fillStyle = '#dce7ee';
-  upperCtx.fillRect(maskX, maskY, maskW, maskH);
-  const det = await faceapi
-    .detectSingleFace(upperCanvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.2 }))
-    .withFaceLandmarks()
-    .withFaceDescriptor();
-  return det ? det.descriptor : null;
+  const le = ptAvg(p.slice(36, 42));
+  const re = ptAvg(p.slice(42, 48));
+  return [[le.x, le.y], [re.x, re.y], [p[30].x, p[30].y], [p[48].x, p[48].y], [p[54].x, p[54].y]];
 }
 
-// Rotate tilted head upright around eye midpoint so dizzy/injured students leaning sideways still match accurately
-const deskewCanvas = document.createElement('canvas');
-const deskewCtx = deskewCanvas.getContext('2d', { willReadFrequently: true });
-function createDeskewedCanvas(srcCanvas, eyeMid, rollRad) {
-  deskewCanvas.width = srcCanvas.width;
-  deskewCanvas.height = srcCanvas.height;
-  deskewCtx.save();
-  deskewCtx.fillStyle = '#20262b';
-  deskewCtx.fillRect(0, 0, deskewCanvas.width, deskewCanvas.height);
-  deskewCtx.translate(eyeMid.x, eyeMid.y);
-  deskewCtx.rotate(-rollRad);
-  deskewCtx.drawImage(srcCanvas, -eyeMid.x, -eyeMid.y);
-  deskewCtx.restore();
-  return deskewCanvas;
+function fitSim2D(src, dst) {
+  let sx = 0, sy = 0, dx = 0, dy = 0;
+  const n = src.length;
+  for (let i = 0; i < n; i++) { sx += src[i][0]; sy += src[i][1]; dx += dst[i][0]; dy += dst[i][1]; }
+  sx /= n; sy /= n; dx /= n; dy /= n;
+  let numA = 0, numB = 0, den = 0;
+  for (let i = 0; i < n; i++) {
+    const ux = src[i][0] - sx, uy = src[i][1] - sy;
+    const vx = dst[i][0] - dx, vy = dst[i][1] - dy;
+    numA += ux * vx + uy * vy;
+    numB += ux * vy - uy * vx;
+    den += ux * ux + uy * uy;
+  }
+  const a = numA / (den || 1), b = numB / (den || 1);
+  return { a, b, tx: dx - (a * sx - b * sy), ty: dy - (b * sx + a * sy) };
+}
+
+// Automatically aligns AND deskews any head tilt up to 48 deg into canonical 112x112 ArcFace space
+async function embedArcFaceFromCanvas(srcCanvas, lm, maskLower = false) {
+  if (!arcSess || !lm?.positions?.length) return null;
+  const { a, b, tx, ty } = fitSim2D(get5PtsFrom68(lm), ARC_DST);
+  arcAlignCtx.setTransform(1, 0, 0, 1, 0, 0);
+  arcAlignCtx.fillStyle = '#808080';
+  arcAlignCtx.fillRect(0, 0, 112, 112);
+  arcAlignCtx.setTransform(a, b, -b, a, tx, ty);
+  arcAlignCtx.drawImage(srcCanvas, 0, 0);
+  if (maskLower) {
+    arcAlignCtx.setTransform(1, 0, 0, 1, 0, 0);
+    arcAlignCtx.fillStyle = '#dce7ee';
+    arcAlignCtx.fillRect(0, 68, 112, 44);
+  }
+  const data = arcAlignCtx.getImageData(0, 0, 112, 112).data;
+  const stride = 112 * 112;
+  for (let i = 0; i < stride; i++) {
+    arcTensorBuf[i] = (data[i * 4] - 127.5) / 127.5;
+    arcTensorBuf[stride + i] = (data[i * 4 + 1] - 127.5) / 127.5;
+    arcTensorBuf[2 * stride + i] = (data[i * 4 + 2] - 127.5) / 127.5;
+  }
+  const feeds = { [arcSess.inputNames[0]]: new ort.Tensor('float32', arcTensorBuf, [1, 3, 112, 112]) };
+  const res = await arcSess.run(feeds);
+  const out = Float32Array.from(res[arcSess.outputNames[0]].data);
+  let norm = 0;
+  for (let i = 0; i < out.length; i++) norm += out[i] * out[i];
+  norm = Math.sqrt(norm) || 1;
+  for (let i = 0; i < out.length; i++) out[i] /= norm;
+  return out;
 }
 
 function cropLiveThumb(srcCanvas, box) {
@@ -913,7 +983,6 @@ function cropLiveThumb(srcCanvas, box) {
   } catch { return ''; }
 }
 
-// Normalized cranial-trait similarity (how closely the student's unique eye/brow/nose/face proportions match)
 function geoTraitSimilarity(a, b) {
   if (!a || !b || a.length !== 6 || b.length !== 6) return 0;
   let dot = 0, na = 0, nb = 0;
@@ -930,94 +999,82 @@ function geoTraitSimilarity(a, b) {
   return den > 1e-4 ? dot / den : 0;
 }
 
-let maxSimBuf = new Float32Array(0);
-function bestMatch(desc, liveGeo, useUpper = false) {
-  const rawData = useUpper ? upperRefData : refData;
-  const zcaData = useUpper ? upperZcaData : refZcaData;
+let maxRawCosBuf = new Float32Array(0);
+let maxCenCosBuf = new Float32Array(0);
+function bestMatch(desc512, liveGeo, useUpper = false) {
+  const rawData = useUpper ? upperRawData : refRawData;
+  const cenData = useUpper ? upperCenteredData : refCenteredData;
   const idxArr = useUpper ? upperRefStudentIdx : refStudentIdx;
   const stuMean = useUpper ? upperStuMean : fullStuMean;
   const stuStd = useUpper ? upperStuStd : fullStuStd;
-  const centroids = useUpper ? upperCentroidsZ : fullCentroidsZ;
   const hasVec = useUpper ? upperHasVec : fullHasVec;
-  const model = useUpper ? zcaUpper : zcaFull;
+  const mu = useUpper ? arcMuUpper : arcMuFull;
 
   const N = students.length;
-  if (!idxArr.length) return { s: null, d: 9, sim: -1, z: -9, margin: 0, channel: useUpper ? 'upper' : 'full' };
-  if (maxSimBuf.length !== N) maxSimBuf = new Float32Array(N);
-  maxSimBuf.fill(-9);
-  minSqBuf.fill(1e9);
+  if (!idxArr.length) return { s: null, cos: -1, cenCos: -1, z: -9, margin: 0, channel: useUpper ? 'upper' : 'full' };
+  if (maxRawCosBuf.length !== N) {
+    maxRawCosBuf = new Float32Array(N);
+    maxCenCosBuf = new Float32Array(N);
+  }
+  maxRawCosBuf.fill(-9);
+  maxCenCosBuf.fill(-9);
 
-  // Transform live query into school-decorrelated ZCA distinctive feature space
-  const qZca = applyZCA(desc, model);
+  const qCen = centerVec512(desc512, mu);
 
-  // Compute best ZCA cosine similarity & raw Euclidean distance per student across all enrolled samples
   const total = idxArr.length;
   for (let k = 0; k < total; k++) {
-    const base = k * 128;
-    let sim = 0, sq = 0;
-    for (let j = 0; j < 128; j += 4) {
-      sim += qZca[j] * zcaData[base + j]
-        + qZca[j + 1] * zcaData[base + j + 1]
-        + qZca[j + 2] * zcaData[base + j + 2]
-        + qZca[j + 3] * zcaData[base + j + 3];
-      const e0 = desc[j] - rawData[base + j];
-      const e1 = desc[j + 1] - rawData[base + j + 1];
-      const e2 = desc[j + 2] - rawData[base + j + 2];
-      const e3 = desc[j + 3] - rawData[base + j + 3];
-      sq += e0 * e0 + e1 * e1 + e2 * e2 + e3 * e3;
+    const base = k * DIM;
+    let rCos = 0, cCos = 0;
+    for (let j = 0; j < DIM; j += 4) {
+      rCos += desc512[j] * rawData[base + j]
+        + desc512[j + 1] * rawData[base + j + 1]
+        + desc512[j + 2] * rawData[base + j + 2]
+        + desc512[j + 3] * rawData[base + j + 3];
+      cCos += qCen[j] * cenData[base + j]
+        + qCen[j + 1] * cenData[base + j + 1]
+        + qCen[j + 2] * cenData[base + j + 2]
+        + qCen[j + 3] * cenData[base + j + 3];
     }
     const si = idxArr[k];
-    if (sim > maxSimBuf[si]) maxSimBuf[si] = sim;
-    if (sq < minSqBuf[si]) minSqBuf[si] = sq;
+    if (rCos > maxRawCosBuf[si]) maxRawCosBuf[si] = rCos;
+    if (cCos > maxCenCosBuf[si]) maxCenCosBuf[si] = cCos;
   }
 
-  // Also blend with per-student distinctive-dimension weighted centroid similarity
   let qSum = 0, qSum2 = 0, qCnt = 0;
   for (let i = 0; i < N; i++) {
-    if (!hasVec[i] || maxSimBuf[i] < -5) continue;
-    const bi = i * 128;
-    let wNum = 0, wDen = 0;
-    for (let j = 0; j < 128; j++) {
-      const ci = centroids[bi + j];
-      // Amplify dimensions where THIS student uniquely stands out from the school average
-      const w = 1 + 2.2 * Math.abs(ci);
-      wNum += w * qZca[j] * ci;
-      wDen += w * ci * ci;
-    }
-    const distinctSim = wDen > 0 ? wNum / wDen : maxSimBuf[i];
-    const geoBonus = liveGeo && students[i].g ? geoTraitSimilarity(liveGeo, students[i].g) * 0.035 : 0;
-    const fused = maxSimBuf[i] * 0.65 + distinctSim * 0.35 + geoBonus;
-    maxSimBuf[i] = fused;
-    qSum += fused;
-    qSum2 += fused * fused;
+    if (!hasVec[i] || maxCenCosBuf[i] < -5) continue;
+    const geoBonus = liveGeo && students[i].g ? geoTraitSimilarity(liveGeo, students[i].g) * 0.015 : 0;
+    const score = maxCenCosBuf[i] + geoBonus;
+    maxCenCosBuf[i] = score;
+    qSum += score;
+    qSum2 += score * score;
     qCnt++;
   }
 
-  if (qCnt < 2) return { s: null, d: 9, sim: -1, z: -9, margin: 0, channel: useUpper ? 'upper' : 'full' };
+  if (qCnt < 2) return { s: null, cos: -1, cenCos: -1, z: -9, margin: 0, channel: useUpper ? 'upper' : 'full' };
   const qMean = qSum / qCnt;
-  const qStd = Math.sqrt(Math.max(0.0025, qSum2 / qCnt - qMean * qMean));
+  const qStd = Math.sqrt(Math.max(0.0016, qSum2 / qCnt - qMean * qMean));
 
-  // Symmetric AS-Norm Z-score: how strongly candidate i stands out above BOTH this live frame's cohort AND student i's own lookalikes
-  let b1 = { i: -1, z: -99, sim: -1, rawD: 9 };
-  let b2 = { i: -1, z: -99, sim: -1, rawD: 9 };
+  let b1 = { i: -1, z: -99, cos: -1, cenCos: -1 };
+  let b2 = { i: -1, z: -99, cos: -1, cenCos: -1 };
   for (let i = 0; i < N; i++) {
-    if (!hasVec[i] || maxSimBuf[i] < -5) continue;
-    const sVal = maxSimBuf[i];
+    if (!hasVec[i] || maxCenCosBuf[i] < -5) continue;
+    const sVal = maxCenCosBuf[i];
     const zQ = (sVal - qMean) / qStd;
-    const zT = (sVal - stuMean[i]) / (stuStd[i] || 0.12);
+    const zT = (sVal - stuMean[i]) / (stuStd[i] || 0.08);
     const z = 0.5 * (zQ + zT);
     if (z > b1.z) {
       b2 = b1;
-      b1 = { i, z, sim: sVal, rawD: Math.sqrt(minSqBuf[i]) };
+      b1 = { i, z, cos: maxRawCosBuf[i], cenCos: sVal };
     } else if (z > b2.z) {
-      b2 = { i, z, sim: sVal, rawD: Math.sqrt(minSqBuf[i]) };
+      b2 = { i, z, cos: maxRawCosBuf[i], cenCos: sVal };
     }
   }
 
   return {
     s: b1.i >= 0 ? students[b1.i] : null,
-    d: b1.rawD,
-    sim: b1.sim,
+    cos: b1.cos,
+    cenCos: b1.cenCos,
     z: b1.z,
     margin: b1.z - b2.z,
     channel: useUpper ? 'upper' : 'full',
@@ -1148,7 +1205,7 @@ function scheduleScan(ms) {
 }
 
 function shouldPauseInference() {
-  if (!scanning || !cameraReady || !modelsReady || document.hidden) return true;
+  if (!scanning || !cameraReady || !modelsReady || !arcSess || document.hidden) return true;
   if ($('#studentModal').open || $('#detailModal').open || $('#passModal').open || $('#bulkModal').open) return true;
   if (isMobileLayout()) {
     if (activeTab !== 'scan' || locked !== null) return true;
@@ -1170,7 +1227,7 @@ function getDetectorOptions(forceSsd = false) {
 
 async function analyzeCurrentFrame(forceInstant = false) {
   const v = $('#video');
-  if (v.readyState < 2 || !v.videoWidth) return 'not_ready';
+  if (v.readyState < 2 || !v.videoWidth || !arcSess) return 'not_ready';
   const targetW = forceInstant ? 480 : (cfg.lite ? 256 : 360);
   const scale = v.videoWidth / targetW;
   const targetH = Math.round(v.videoHeight / scale);
@@ -1185,8 +1242,7 @@ async function analyzeCurrentFrame(forceInstant = false) {
   const det = await faceapi
     .detectSingleFace(scanCanvas, detOpts)
     .withFaceLandmarks()
-    .withFaceExpressions()
-    .withFaceDescriptor();
+    .withFaceExpressions();
 
   if (!det) {
     emptyFrames++;
@@ -1196,10 +1252,10 @@ async function analyzeCurrentFrame(forceInstant = false) {
     drawFaceOverlay(null);
     if (!injuryMode) setFaceStatePill('');
     if (!locked) {
-      setCamStatus('พร้อมสแกนใบหน้าและดวงตา', 'live');
+      setCamStatus('พร้อมสแกน ArcFace 512 มิติ', 'live');
       $('#camHint').textContent = injuryMode
         ? 'โหมดผู้ป่วยบาดเจ็บ/แมสก์: ให้เห็นดวงตาและช่วงบนของใบหน้า'
-        : 'มองตรงที่กล้อง ยิ้ม ปากขยับ หรือใส่แมสก์ก็สแกนได้';
+        : 'มองตรงที่กล้อง ระบบ ArcFace 512 มิติจะแยกจุดเด่นอัตโนมัติ';
     }
     return 'no_face';
   }
@@ -1227,107 +1283,91 @@ async function analyzeCurrentFrame(forceInstant = false) {
     }
   }
 
-  let analysis = analyzeFaceLandmarks(det.landmarks, det.expressions);
-  // Only skip pure mid-blink frames; NEVER block squinting in pain, smiling, or talking!
+  const analysis = analyzeFaceLandmarks(det.landmarks, det.expressions);
   if (analysis?.fullyBlinking && !forceInstant && !injuryMode) {
     drawFaceOverlay(fullBox, det.landmarks, scale, 'กำลังตรวจดวงตา…', 'hsl(197 72% 40%)', false);
     return 'blink';
   }
 
-  // Detect automatic lower-face occlusion (surgical mask / gauze / bandage / hand over mouth)
   const lowerOccluded = detectLowerFaceOcclusion(scanCtx, det.landmarks, sb, targetW, targetH);
-
-  // Automatic head-tilt deskew for dizzy/injured patients tilting their head (11..48 deg)
-  let activeCanvas = scanCanvas;
-  let activeDet = det;
-  let deskewed = false;
-  if (analysis?.tilted) {
-    const rotC = createDeskewedCanvas(scanCanvas, analysis.eyeMid, analysis.rollRad);
-    const rdet = await faceapi
-      .detectSingleFace(rotC, getDetectorOptions(true))
-      .withFaceLandmarks()
-      .withFaceDescriptor();
-    if (rdet) {
-      activeCanvas = rotC;
-      activeDet = rdet;
-      deskewed = true;
-      const reAn = analyzeFaceLandmarks(rdet.landmarks, det.expressions);
-      if (reAn) analysis = { ...analysis, geo: reAn.geo };
-    }
-  }
-
-  // Adaptive status tags for nurse visibility
   const adaptiveTags = [];
   if (injuryMode) adaptiveTags.push('โหมดบาดเจ็บ/แมสก์');
   else if (lowerOccluded) adaptiveTags.push('ตรวจพบปิดช่วงล่าง/แมสก์');
   if (analysis?.smiling) adaptiveTags.push('กำลังยิ้ม');
   if (analysis?.mouthMoving) adaptiveTags.push('ปากขยับ');
   if (analysis?.painOrDiscomfort || analysis?.squinting) adaptiveTags.push('สีหน้าไม่สบาย/หรี่ตา');
-  if (deskewed) adaptiveTags.push('ปรับมุมเอียงอัตโนมัติ');
+  if (analysis?.tilted) adaptiveTags.push('ปรับมุมเอียงอัตโนมัติ');
 
   const needUpperAssist = injuryMode || lowerOccluded || analysis?.smiling || analysis?.mouthMoving || analysis?.painOrDiscomfort;
   if (adaptiveTags.length) {
-    setFaceStatePill(`ปรับโหมด: ${adaptiveTags.slice(0, 2).join(' · ')}`, injuryMode || lowerOccluded);
+    setFaceStatePill(`ArcFace: ${adaptiveTags.slice(0, 2).join(' · ')}`, injuryMode || lowerOccluded);
   } else {
     setFaceStatePill('');
   }
 
-  // Temporal descriptor smoothing while head stays steady
+  // Extract 512-d InsightFace ArcFace embedding (5-pt Umeyama warp auto-straightens tilted heads!)
+  const raw = await embedArcFaceFromCanvas(scanCanvas, det.landmarks, false);
+  if (!raw) return 'no_embed';
+
+  // Temporal 512-d embedding smoothing while head stays steady
   const cx = sb.x + sb.width / 2;
   const cy = sb.y + sb.height / 2;
-  const raw = activeDet.descriptor;
   let query = raw;
   if (!forceInstant && prevDesc && prevCenter && Math.hypot(cx - prevCenter.x, cy - prevCenter.y) < targetW * 0.18) {
-    for (let i = 0; i < 128; i++) smoothDesc[i] = raw[i] * 0.6 + prevDesc[i] * 0.4;
+    let n = 0;
+    for (let i = 0; i < DIM; i++) {
+      const v = raw[i] * 0.62 + prevDesc[i] * 0.38;
+      smoothDesc[i] = v;
+      n += v * v;
+    }
+    n = Math.sqrt(n) || 1;
+    for (let i = 0; i < DIM; i++) smoothDesc[i] /= n;
     query = smoothDesc;
   }
   prevDesc = Float32Array.from(query);
   prevCenter = { x: cx, y: cy };
 
-  // Channel 1: ZCA Distinctive Full-Face Matching (+ per-person trait weighting & normalized cranial ratios)
+  // Channel 1: Full-face ArcFace 512-d + Mean-Centered AS-Norm Z-score
   let best = bestMatch(query, analysis?.geo || null, false);
 
-  // Channel 2: ZCA Upper-Face Matching whenever smiling, talking, grimacing, injured, or masked
-  let liveUpperDesc = null;
-  if (upperRefStudentIdx.length && (injuryMode || lowerOccluded || (needUpperAssist && best.z < 4.8) || (forceInstant && best.z < 4.5))) {
-    const uVec = await extractUpperFaceDescriptor(activeCanvas, activeDet.landmarks, activeDet.detection.box);
+  // Channel 2: Upper-face ArcFace 512-d pass (canonical y<68) when masked/injured/smiling/talking
+  let liveUpperVec = null;
+  if (upperRefStudentIdx.length && (injuryMode || lowerOccluded || (needUpperAssist && best.cos < 0.50) || (forceInstant && best.cos < 0.48))) {
+    const uVec = await embedArcFaceFromCanvas(scanCanvas, det.landmarks, true);
     if (uVec) {
-      liveUpperDesc = Array.from(uVec, (x) => Math.round(x * 10000) / 10000);
+      liveUpperVec = encodeVecQ16(uVec);
       const upperMatch = bestMatch(uVec, analysis?.geo || null, true);
-      if (upperMatch.s && (injuryMode || lowerOccluded || upperMatch.z > best.z + 0.25)) {
+      if (upperMatch.s && (injuryMode || lowerOccluded || upperMatch.z > best.z + 0.35)) {
         best = upperMatch;
       }
     }
   }
 
-  // Save clean live sample for 1-tap or auto learning
   lastLiveFace = {
-    desc: Array.from(query, (x) => Math.round(x * 10000) / 10000),
-    upperDesc: liveUpperDesc,
+    desc: encodeVecQ16(query),
+    upperDesc: liveUpperVec,
     geo: analysis?.geo || null,
-    photo: cropLiveThumb(activeCanvas, activeDet.detection.box),
+    photo: cropLiveThumb(scanCanvas, sb),
     ts: Date.now(),
   };
 
-  // Map user's strictness slider (cfg.thr 0.40..0.60, default 0.50) to ZCA + AS-Norm gates
-  // Higher cfg.thr = slightly easier lock; lower cfg.thr = stricter anti-confusion
+  // ArcFace 512-d anti-confusion gates mapped to cfg.thr slider (0.40..0.60, default 0.50)
+  // Remember: ArcFace same-person live = 0.48..0.95 | different Thai students = 0.00..0.35
   const ease = (cfg.thr - 0.50); // -0.10 .. +0.10
   const isUpper = best.channel === 'upper';
-  const minSim = Math.max(0.38, (isUpper ? 0.46 : 0.49) - ease * 0.65 - (forceInstant ? 0.02 : 0));
-  const minZ = Math.max(3.2, (isUpper ? 3.70 : 3.90) - ease * 3.5 - (forceInstant ? 0.15 : 0));
-  const minMargin = Math.max(0.55, (isUpper ? 0.72 : 0.85) - ease * 1.8);
-  const maxRaw = Math.min(0.58, (isUpper ? 0.54 : 0.52) + ease * 0.5 + (injuryMode ? 0.04 : 0));
+  const minCos = Math.max(0.32, (isUpper ? 0.39 : 0.42) - ease * 0.55 - (forceInstant ? 0.02 : 0));
+  const minZ = Math.max(3.2, (isUpper ? 3.70 : 3.85) - ease * 3.0 - (forceInstant ? 0.15 : 0));
+  const minMargin = Math.max(0.60, (isUpper ? 0.80 : 0.90) - ease * 1.5);
 
-  const veryStrong = best.s && best.sim >= 0.62 && best.z >= 5.0 && best.margin >= 1.35 && best.d < 0.46;
-  const verified = best.s && best.sim >= minSim && best.z >= minZ && best.margin >= minMargin && best.d < maxRaw;
-  const ambiguous = best.s && best.z >= 3.2 && best.sim >= 0.40 && !verified;
+  const veryStrong = best.s && best.cos >= 0.54 && best.z >= 4.7 && best.margin >= 1.35;
+  const verified = best.s && best.cos >= minCos && best.z >= minZ && best.margin >= minMargin;
+  const ambiguous = best.s && best.cos >= 0.35 && best.z >= 3.2 && !verified;
 
   if (veryStrong || verified) {
-    // Confidence reflects BOTH ZCA distinctive similarity and Z-score separation
-    const conf = Math.round(Math.max(60, Math.min(99, 55 + best.sim * 42 + Math.min(12, Math.max(0, best.margin) * 4))));
-    const modeNote = isUpper ? ' (จุดเด่นดวงตาและช่วงบน)' : ' (จุดเด่นเฉพาะบุคคล)';
+    const conf = Math.round(Math.max(62, Math.min(99, 52 + best.cos * 48)));
+    const modeNote = isUpper ? ' (ArcFace ช่วงตา/บนใบหน้า)' : ' (ArcFace 512 มิติ)';
     drawFaceOverlay(fullBox, det.landmarks, scale, `${best.s._short} · ${conf}%`, 'hsl(150 62% 32%)', isUpper);
-    $('#camHint').textContent = `ยืนยันจุดเด่นตรงกับ ${best.s.name}${modeNote}`;
+    $('#camHint').textContent = `ยืนยันตัวตนตรงกับ ${best.s.name}${modeNote}`;
 
     if (candidate.code === best.s.code) candidate.n++;
     else candidate = { code: best.s.code, n: 1 };
@@ -1335,7 +1375,7 @@ async function analyzeCurrentFrame(forceInstant = false) {
     const cool = forceInstant ? 0 : (cooldown.get(best.s.code) || 0);
     const needed = (veryStrong || forceInstant) ? 1 : 2;
     if (candidate.n >= needed && !locked && Date.now() > cool) {
-      const methodLabel = isUpper ? 'สแกนจุดเด่นดวงตา/ช่วงบน' : 'สแกนจุดเด่นใบหน้า';
+      const methodLabel = isUpper ? 'สแกน ArcFace (ช่วงตา/บน)' : 'สแกน ArcFace 512 มิติ';
       selectStudent(best.s, { method: methodLabel, confidence: conf, liveDesc: lastLiveFace });
       feedback(true);
       return 'matched';
@@ -1345,9 +1385,9 @@ async function analyzeCurrentFrame(forceInstant = false) {
 
   candidate = { code: null, n: 0 };
   if (ambiguous) {
-    drawFaceOverlay(fullBox, det.landmarks, scale, 'กำลังแยกจุดเด่นใบหน้า…', 'hsl(36 90% 44%)', isUpper);
+    drawFaceOverlay(fullBox, det.landmarks, scale, 'กำลังแยกจุดเด่น ArcFace…', 'hsl(36 90% 44%)', isUpper);
     if (!locked) {
-      $('#camHint').textContent = 'ขยับเข้าใกล้และมองตรงอีกนิดเพื่อแยกจุดเด่นเฉพาะตัว';
+      $('#camHint').textContent = 'ขยับเข้าใกล้และมองตรงอีกนิดเพื่อยืนยันตัวตน';
     }
     return 'ambiguous';
   }
@@ -1355,7 +1395,7 @@ async function analyzeCurrentFrame(forceInstant = false) {
   drawFaceOverlay(fullBox, det.landmarks, scale, 'ไม่พบในฐานข้อมูล', 'hsl(0 68% 48%)', injuryMode || lowerOccluded);
   if (!locked) {
     $('#camHint').textContent = forceInstant
-      ? 'ไม่ตรงกับนักเรียนในระบบ — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" หรือเพิ่มนักเรียนใหม่ในแอดมิน'
+      ? 'ไม่ตรงกับนักเรียนในระบบ — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" หรือเพิ่มนักเรียนในแอดมิน'
       : 'ไม่พบรายชื่อที่ตรงกัน (ฐานข้อมูลปัจจุบันมี ม.6 · ใช้ช่องค้นหาด้านล่างได้)';
   }
   return 'unknown';
@@ -1635,15 +1675,15 @@ function appendLiveFaceToStudent(s, sample, silent = false) {
     code: s.code, name: s.name, room: s.room, no: s.no || '',
     advisor: s.advisor || '', allergy: s.allergy || '', chronic: s.chronic || '',
     phone: s.phone || '', photo: s.photo || sample.photo || '',
-    d: (s.d || []).map((v) => [...v]), u: (s.u || []).map((v) => [...v]),
+    d: filterValid512(s.d), u: filterValid512(s.u),
     g: s.g ? [...s.g] : null, custom: true,
   };
-  const descs = Array.isArray(base.d) ? base.d.map((v) => [...v]) : [];
+  const descs = filterValid512(base.d);
   if (descs.length >= 6) descs.splice(3, 1);
   descs.push(sample.desc);
   base.d = descs;
   if (sample.upperDesc) {
-    const uList = Array.isArray(base.u) ? base.u.map((v) => [...v]) : [];
+    const uList = filterValid512(base.u);
     if (uList.length >= 3) uList.splice(1, 1);
     uList.push(sample.upperDesc);
     base.u = uList;
@@ -2690,8 +2730,8 @@ function openStudentModal(code) {
     $('#sfAllergy').value = s.allergy || '';
     $('#sfChronic').value = s.chronic || '';
     $('#sfPhone').value = s.phone || '';
-    enrollDescriptors = (s.d || []).map((v) => [...v]);
-    enrollUpperDescriptors = (s.u || []).map((v) => [...v]);
+    enrollDescriptors = filterValid512(s.d);
+    enrollUpperDescriptors = filterValid512(s.u);
     enrollGeo = s.g ? [...s.g] : null;
     enrollPhotoData = s.photo || '';
     $('#btnDeleteStudent').classList.remove('hidden');
@@ -2755,9 +2795,12 @@ async function extractFaceFromSource(sourceEl, srcW, srcH) {
 
   const det = await faceapi
     .detectSingleFace(c, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.35 }))
-    .withFaceLandmarks()
-    .withFaceDescriptor();
+    .withFaceLandmarks();
   if (!det) return null;
+
+  const fullVec = await embedArcFaceFromCanvas(c, det.landmarks, false);
+  const upperVec = await embedArcFaceFromCanvas(c, det.landmarks, true);
+  if (!fullVec) return null;
 
   const b = det.detection.box;
   const side = Math.max(b.width, b.height) * 1.45;
@@ -2768,10 +2811,9 @@ async function extractFaceFromSource(sourceEl, srcW, srcH) {
   tc.getContext('2d').drawImage(c, sx, sy, Math.min(side, c.width), Math.min(side, c.height), 0, 0, 180, 180);
 
   const analysis = analyzeFaceLandmarks(det.landmarks);
-  const uVec = await extractUpperFaceDescriptor(c, det.landmarks, b);
   return {
-    descriptor: Array.from(det.descriptor, (x) => Math.round(x * 10000) / 10000),
-    upperDescriptor: uVec ? Array.from(uVec, (x) => Math.round(x * 10000) / 10000) : null,
+    descriptor: encodeVecQ16(fullVec),
+    upperDescriptor: upperVec ? encodeVecQ16(upperVec) : null,
     geo: analysis?.geo || null,
     photo: tc.toDataURL('image/jpeg', 0.8),
   };

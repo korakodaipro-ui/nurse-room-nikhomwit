@@ -1,4 +1,4 @@
-const CACHE = 'nurse-room-v9';
+const CACHE = 'nurse-room-v10';
 const PRECACHE = [
   './',
   './index.html',
@@ -8,6 +8,9 @@ const PRECACHE = [
   './icons/icon.svg',
   './icons/icon-192.png',
   './lib/face-api.esm.js',
+  './lib/ort/ort.wasm.min.mjs',
+  './lib/ort/ort-wasm-simd-threaded.mjs',
+  './lib/ort/ort-wasm-simd-threaded.wasm',
   './models/ssd_mobilenetv1_model-weights_manifest.json',
   './models/ssd_mobilenetv1_model.bin',
   './models/tiny_face_detector_model-weights_manifest.json',
@@ -16,8 +19,7 @@ const PRECACHE = [
   './models/face_landmark_68_model.bin',
   './models/face_expression_model-weights_manifest.json',
   './models/face_expression_model.bin',
-  './models/face_recognition_model-weights_manifest.json',
-  './models/face_recognition_model.bin',
+  './models/w600k_mbf.onnx',
   './data/students.enc.json',
 ];
 
@@ -41,7 +43,6 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(request.url);
   if (url.hostname.includes('script.google.com') || url.hostname.includes('googleusercontent.com')) return;
 
-  // Heavy immutable assets (AI models, face-api lib, fonts): Cache-First for instant startup
   const isImmutable = url.pathname.includes('/models/')
     || url.pathname.includes('/lib/')
     || url.hostname.includes('fonts.gstatic.com');
@@ -58,8 +59,6 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // App shell (HTML/CSS/JS) & encrypted DB: Network-First so updates apply immediately when online,
-  // with automatic cache fallback when offline.
   e.respondWith(
     caches.open(CACHE).then(async (cache) => {
       try {
