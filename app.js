@@ -182,13 +182,87 @@ function saveRecords(recs) {
 
 /* ---------- Student DB (encrypted base + admin overrides) ---------- */
 let baseStudents = [];
+let zcaFull = null;  // { mu: Float32Array(128), W: Float32Array(128*128) }
+let zcaUpper = null; // { mu: Float32Array(128), W: Float32Array(128*128) }
+let geoStats = null; // { mu: number[6], std: number[6] }
 let students = [];
 let byCode = new Map();
 let refData = new Float32Array(0);
+let refZcaData = new Float32Array(0);
 let refStudentIdx = new Int32Array(0);
 let upperRefData = new Float32Array(0);
+let upperZcaData = new Float32Array(0);
 let upperRefStudentIdx = new Int32Array(0);
+// Per-student T-Norm impostor baseline (mean & std of similarity against other 280 students)
+let fullStuMean = new Float32Array(0), fullStuStd = new Float32Array(0);
+let upperStuMean = new Float32Array(0), upperStuStd = new Float32Array(0);
+// Per-student whitened centroids + distinctive trait weight mask (emphasizing each person's unique features)
+let fullCentroidsZ = new Float32Array(0), upperCentroidsZ = new Float32Array(0);
+let fullHasVec = new Uint8Array(0), upperHasVec = new Uint8Array(0);
 let minSqBuf = new Float32Array(0);
+
+function applyZCA(vec, model) {
+  const out = new Float32Array(128);
+  if (!model) {
+    let n = 0;
+    for (let i = 0; i < 128; i++) { out[i] = vec[i]; n += vec[i] * vec[i]; }
+    n = Math.sqrt(n) || 1;
+    for (let i = 0; i < 128; i++) out[i] /= n;
+    return out;
+  }
+  const { mu, W } = model;
+  const centered = new Float32Array(128);
+  for (let j = 0; j < 128; j++) centered[j] = vec[j] - mu[j];
+  let norm = 0;
+  for (let i = 0; i < 128; i++) {
+    const row = i * 128;
+    let s = 0;
+    for (let j = 0; j < 128; j += 4) {
+      s += W[row + j] * centered[j]
+        + W[row + j + 1] * centered[j + 1]
+        + W[row + j + 2] * centered[j + 2]
+        + W[row + j + 3] * centered[j + 3];
+    }
+    out[i] = s;
+    norm += s * s;
+  }
+  norm = Math.sqrt(norm) || 1;
+  for (let i = 0; i < 128; i++) out[i] /= norm;
+  return out;
+}
+
+function computeCohortTNorm(centroids, hasVec, count) {
+  const mean = new Float32Array(count);
+  const std = new Float32Array(count);
+  std.fill(0.12);
+  const active = [];
+  for (let i = 0; i < count; i++) if (hasVec[i]) active.push(i);
+  if (active.length < 3) return { mean, std };
+
+  for (let a = 0; a < active.length; a++) {
+    const i = active[a];
+    const bi = i * 128;
+    let s = 0, s2 = 0, n = 0;
+    for (let b = 0; b < active.length; b++) {
+      if (a === b) continue;
+      const bj = active[b] * 128;
+      let dot = 0;
+      for (let k = 0; k < 128; k += 4) {
+        dot += centroids[bi + k] * centroids[bj + k]
+          + centroids[bi + k + 1] * centroids[bj + k + 1]
+          + centroids[bi + k + 2] * centroids[bj + k + 2]
+          + centroids[bi + k + 3] * centroids[bj + k + 3];
+      }
+      s += dot;
+      s2 += dot * dot;
+      n++;
+    }
+    const m = s / n;
+    mean[i] = m;
+    std[i] = Math.sqrt(Math.max(0.0025, s2 / n - m * m));
+  }
+  return { mean, std };
+}
 
 function getCustomStudents() { return LS.get('nr_custom_students', {}); }
 function setCustomStudents(map) { LS.set('nr_custom_students', map); }
@@ -262,31 +336,68 @@ function rebuildStudentIndex() {
     totalUpper += s.u.length;
   }
 
+  const N = students.length;
   refData = new Float32Array(totalVecs * 128);
+  refZcaData = new Float32Array(totalVecs * 128);
   refStudentIdx = new Int32Array(totalVecs);
   upperRefData = new Float32Array(totalUpper * 128);
+  upperZcaData = new Float32Array(totalUpper * 128);
   upperRefStudentIdx = new Int32Array(totalUpper);
-  minSqBuf = new Float32Array(students.length);
+  fullCentroidsZ = new Float32Array(N * 128);
+  upperCentroidsZ = new Float32Array(N * 128);
+  fullHasVec = new Uint8Array(N);
+  upperHasVec = new Uint8Array(N);
+  minSqBuf = new Float32Array(N);
 
   let k = 0, uk = 0;
-  for (let i = 0; i < students.length; i++) {
+  for (let i = 0; i < N; i++) {
+    const fSum = new Float32Array(128);
+    let fCnt = 0;
     for (const vec of students[i].d) {
       if (vec && vec.length === 128) {
         refData.set(vec, k * 128);
+        const z = applyZCA(vec, zcaFull);
+        refZcaData.set(z, k * 128);
+        for (let j = 0; j < 128; j++) fSum[j] += z[j];
         refStudentIdx[k] = i;
-        k++;
+        k++; fCnt++;
       }
     }
+    if (fCnt) {
+      let n = 0;
+      for (let j = 0; j < 128; j++) n += fSum[j] * fSum[j];
+      n = Math.sqrt(n) || 1;
+      for (let j = 0; j < 128; j++) fullCentroidsZ[i * 128 + j] = fSum[j] / n;
+      fullHasVec[i] = 1;
+    }
+
+    const uSum = new Float32Array(128);
+    let uCnt = 0;
     for (const vec of students[i].u) {
       if (vec && vec.length === 128) {
         upperRefData.set(vec, uk * 128);
+        const z = applyZCA(vec, zcaUpper);
+        upperZcaData.set(z, uk * 128);
+        for (let j = 0; j < 128; j++) uSum[j] += z[j];
         upperRefStudentIdx[uk] = i;
-        uk++;
+        uk++; uCnt++;
       }
+    }
+    if (uCnt) {
+      let n = 0;
+      for (let j = 0; j < 128; j++) n += uSum[j] * uSum[j];
+      n = Math.sqrt(n) || 1;
+      for (let j = 0; j < 128; j++) upperCentroidsZ[i * 128 + j] = uSum[j] / n;
+      upperHasVec[i] = 1;
     }
   }
   refStudentIdx = refStudentIdx.subarray(0, k);
   upperRefStudentIdx = upperRefStudentIdx.subarray(0, uk);
+
+  const ft = computeCohortTNorm(fullCentroidsZ, fullHasVec, N);
+  fullStuMean = ft.mean; fullStuStd = ft.std;
+  const ut = computeCohortTNorm(upperCentroidsZ, upperHasVec, N);
+  upperStuMean = ut.mean; upperStuStd = ut.std;
 }
 
 /* ---------- App runtime state ---------- */
@@ -451,6 +562,9 @@ async function unlock(pin, remember) {
   try {
     const db = await decryptDb(pin);
     baseStudents = db.students || [];
+    zcaFull = db.zcaFull ? { mu: Float32Array.from(db.zcaFull.mu), W: Float32Array.from(db.zcaFull.W) } : null;
+    zcaUpper = db.zcaUpper ? { mu: Float32Array.from(db.zcaUpper.mu), W: Float32Array.from(db.zcaUpper.W) } : null;
+    geoStats = db.geoStats || null;
     rebuildStudentIndex();
     if (remember) localStorage.setItem('nr_pin', pin);
     else localStorage.removeItem('nr_pin');
@@ -799,59 +913,113 @@ function cropLiveThumb(srcCanvas, box) {
   } catch { return ''; }
 }
 
-let minSq2Buf = new Float32Array(0);
+// Normalized cranial-trait similarity (how closely the student's unique eye/brow/nose/face proportions match)
+function geoTraitSimilarity(a, b) {
+  if (!a || !b || a.length !== 6 || b.length !== 6) return 0;
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < 6; i++) {
+    const mu = geoStats ? geoStats.mu[i] : 0;
+    const sd = geoStats ? (geoStats.std[i] || 0.05) : 0.05;
+    const za = (a[i] - mu) / sd;
+    const zb = (b[i] - mu) / sd;
+    dot += za * zb;
+    na += za * za;
+    nb += zb * zb;
+  }
+  const den = Math.sqrt(na * nb);
+  return den > 1e-4 ? dot / den : 0;
+}
+
+let maxSimBuf = new Float32Array(0);
 function bestMatch(desc, liveGeo, useUpper = false) {
-  const data = useUpper ? upperRefData : refData;
+  const rawData = useUpper ? upperRefData : refData;
+  const zcaData = useUpper ? upperZcaData : refZcaData;
   const idxArr = useUpper ? upperRefStudentIdx : refStudentIdx;
-  if (!idxArr.length) return { s: null, d: 9, combined: 9, gap: 0, channel: useUpper ? 'upper' : 'full' };
-  if (minSq2Buf.length !== students.length) minSq2Buf = new Float32Array(students.length);
+  const stuMean = useUpper ? upperStuMean : fullStuMean;
+  const stuStd = useUpper ? upperStuStd : fullStuStd;
+  const centroids = useUpper ? upperCentroidsZ : fullCentroidsZ;
+  const hasVec = useUpper ? upperHasVec : fullHasVec;
+  const model = useUpper ? zcaUpper : zcaFull;
+
+  const N = students.length;
+  if (!idxArr.length) return { s: null, d: 9, sim: -1, z: -9, margin: 0, channel: useUpper ? 'upper' : 'full' };
+  if (maxSimBuf.length !== N) maxSimBuf = new Float32Array(N);
+  maxSimBuf.fill(-9);
   minSqBuf.fill(1e9);
-  minSq2Buf.fill(1e9);
+
+  // Transform live query into school-decorrelated ZCA distinctive feature space
+  const qZca = applyZCA(desc, model);
+
+  // Compute best ZCA cosine similarity & raw Euclidean distance per student across all enrolled samples
   const total = idxArr.length;
   for (let k = 0; k < total; k++) {
     const base = k * 128;
-    let sum = 0;
+    let sim = 0, sq = 0;
     for (let j = 0; j < 128; j += 4) {
-      const d0 = desc[j] - data[base + j];
-      const d1 = desc[j + 1] - data[base + j + 1];
-      const d2 = desc[j + 2] - data[base + j + 2];
-      const d3 = desc[j + 3] - data[base + j + 3];
-      sum += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+      sim += qZca[j] * zcaData[base + j]
+        + qZca[j + 1] * zcaData[base + j + 1]
+        + qZca[j + 2] * zcaData[base + j + 2]
+        + qZca[j + 3] * zcaData[base + j + 3];
+      const e0 = desc[j] - rawData[base + j];
+      const e1 = desc[j + 1] - rawData[base + j + 1];
+      const e2 = desc[j + 2] - rawData[base + j + 2];
+      const e3 = desc[j + 3] - rawData[base + j + 3];
+      sq += e0 * e0 + e1 * e1 + e2 * e2 + e3 * e3;
     }
     const si = idxArr[k];
-    if (sum < minSqBuf[si]) {
-      minSq2Buf[si] = minSqBuf[si];
-      minSqBuf[si] = sum;
-    } else if (sum < minSq2Buf[si]) {
-      minSq2Buf[si] = sum;
+    if (sim > maxSimBuf[si]) maxSimBuf[si] = sim;
+    if (sq < minSqBuf[si]) minSqBuf[si] = sq;
+  }
+
+  // Also blend with per-student distinctive-dimension weighted centroid similarity
+  let qSum = 0, qSum2 = 0, qCnt = 0;
+  for (let i = 0; i < N; i++) {
+    if (!hasVec[i] || maxSimBuf[i] < -5) continue;
+    const bi = i * 128;
+    let wNum = 0, wDen = 0;
+    for (let j = 0; j < 128; j++) {
+      const ci = centroids[bi + j];
+      // Amplify dimensions where THIS student uniquely stands out from the school average
+      const w = 1 + 2.2 * Math.abs(ci);
+      wNum += w * qZca[j] * ci;
+      wDen += w * ci * ci;
+    }
+    const distinctSim = wDen > 0 ? wNum / wDen : maxSimBuf[i];
+    const geoBonus = liveGeo && students[i].g ? geoTraitSimilarity(liveGeo, students[i].g) * 0.035 : 0;
+    const fused = maxSimBuf[i] * 0.65 + distinctSim * 0.35 + geoBonus;
+    maxSimBuf[i] = fused;
+    qSum += fused;
+    qSum2 += fused * fused;
+    qCnt++;
+  }
+
+  if (qCnt < 2) return { s: null, d: 9, sim: -1, z: -9, margin: 0, channel: useUpper ? 'upper' : 'full' };
+  const qMean = qSum / qCnt;
+  const qStd = Math.sqrt(Math.max(0.0025, qSum2 / qCnt - qMean * qMean));
+
+  // Symmetric AS-Norm Z-score: how strongly candidate i stands out above BOTH this live frame's cohort AND student i's own lookalikes
+  let b1 = { i: -1, z: -99, sim: -1, rawD: 9 };
+  let b2 = { i: -1, z: -99, sim: -1, rawD: 9 };
+  for (let i = 0; i < N; i++) {
+    if (!hasVec[i] || maxSimBuf[i] < -5) continue;
+    const sVal = maxSimBuf[i];
+    const zQ = (sVal - qMean) / qStd;
+    const zT = (sVal - stuMean[i]) / (stuStd[i] || 0.12);
+    const z = 0.5 * (zQ + zT);
+    if (z > b1.z) {
+      b2 = b1;
+      b1 = { i, z, sim: sVal, rawD: Math.sqrt(minSqBuf[i]) };
+    } else if (z > b2.z) {
+      b2 = { i, z, sim: sVal, rawD: Math.sqrt(minSqBuf[i]) };
     }
   }
 
-  let bestIdx = -1, bestCombined = 9, bestRaw = 9, secondCombined = 9;
-  const geoWeight = useUpper ? 0.14 : 0.10;
-  for (let i = 0; i < minSqBuf.length; i++) {
-    if (minSqBuf[i] >= 1e8) continue;
-    const d1 = Math.sqrt(minSqBuf[i]);
-    const d2 = minSq2Buf[i] < 1e8 ? Math.sqrt(minSq2Buf[i]) : d1;
-    const blended = useUpper ? d1 : (d1 * 0.78 + d2 * 0.22);
-    const geoBonus = d1 < 0.70 && liveGeo && students[i].g
-      ? geoDistance(liveGeo, students[i].g) * geoWeight
-      : 0;
-    const combined = blended + geoBonus;
-    if (combined < bestCombined) {
-      secondCombined = bestCombined;
-      bestCombined = combined;
-      bestRaw = d1;
-      bestIdx = i;
-    } else if (combined < secondCombined) {
-      secondCombined = combined;
-    }
-  }
   return {
-    s: bestIdx >= 0 ? students[bestIdx] : null,
-    d: bestRaw,
-    combined: bestCombined,
-    gap: secondCombined - bestCombined,
+    s: b1.i >= 0 ? students[b1.i] : null,
+    d: b1.rawD,
+    sim: b1.sim,
+    z: b1.z,
+    margin: b1.z - b2.z,
     channel: useUpper ? 'upper' : 'full',
   };
 }
@@ -1116,18 +1284,17 @@ async function analyzeCurrentFrame(forceInstant = false) {
   prevDesc = Float32Array.from(query);
   prevCenter = { x: cx, y: cy };
 
-  // Channel 1: Full-face matching (+ rigid upper-face cranial ratios)
+  // Channel 1: ZCA Distinctive Full-Face Matching (+ per-person trait weighting & normalized cranial ratios)
   let best = bestMatch(query, analysis?.geo || null, false);
 
-  // Channel 2: Upper-face/mask-focused matching whenever patient is smiling, talking, grimacing, injured, or masked!
+  // Channel 2: ZCA Upper-Face Matching whenever smiling, talking, grimacing, injured, or masked
   let liveUpperDesc = null;
-  if (upperRefStudentIdx.length && (injuryMode || lowerOccluded || (needUpperAssist && best.d >= 0.38) || (forceInstant && best.d >= 0.42))) {
+  if (upperRefStudentIdx.length && (injuryMode || lowerOccluded || (needUpperAssist && best.z < 4.8) || (forceInstant && best.z < 4.5))) {
     const uVec = await extractUpperFaceDescriptor(activeCanvas, activeDet.landmarks, activeDet.detection.box);
     if (uVec) {
       liveUpperDesc = Array.from(uVec, (x) => Math.round(x * 10000) / 10000);
       const upperMatch = bestMatch(uVec, analysis?.geo || null, true);
-      // Prefer upper-face match when lower face is occluded/moving or when upper-face scores better
-      if (upperMatch.s && (injuryMode || lowerOccluded || upperMatch.combined + 0.015 < best.combined)) {
+      if (upperMatch.s && (injuryMode || lowerOccluded || upperMatch.z > best.z + 0.25)) {
         best = upperMatch;
       }
     }
@@ -1142,25 +1309,33 @@ async function analyzeCurrentFrame(forceInstant = false) {
     ts: Date.now(),
   };
 
-  // Adaptive threshold: give gentle extra room when smiling, mouth moving, masked, or in Injury Mode
-  const adaptBonus = (injuryMode || lowerOccluded) ? 0.055 : (needUpperAssist ? 0.035 : 0);
-  const thr = Math.min(0.60, cfg.thr + adaptBonus + (forceInstant ? 0.03 : 0));
-  const strong = best.s && best.d < 0.40;
-  const pass = best.s && best.d < thr && (best.d < thr - 0.045 || best.gap > 0.014 || forceInstant);
+  // Map user's strictness slider (cfg.thr 0.40..0.60, default 0.50) to ZCA + AS-Norm gates
+  // Higher cfg.thr = slightly easier lock; lower cfg.thr = stricter anti-confusion
+  const ease = (cfg.thr - 0.50); // -0.10 .. +0.10
+  const isUpper = best.channel === 'upper';
+  const minSim = Math.max(0.38, (isUpper ? 0.46 : 0.49) - ease * 0.65 - (forceInstant ? 0.02 : 0));
+  const minZ = Math.max(3.2, (isUpper ? 3.70 : 3.90) - ease * 3.5 - (forceInstant ? 0.15 : 0));
+  const minMargin = Math.max(0.55, (isUpper ? 0.72 : 0.85) - ease * 1.8);
+  const maxRaw = Math.min(0.58, (isUpper ? 0.54 : 0.52) + ease * 0.5 + (injuryMode ? 0.04 : 0));
 
-  if (strong || pass) {
-    const conf = Math.round(Math.max(52, Math.min(99, (1 - best.d * 0.82) * 100)));
-    const modeNote = best.channel === 'upper' ? ' (ช่วงตาและบนใบหน้า)' : '';
-    drawFaceOverlay(fullBox, det.landmarks, scale, `${best.s._short} · ${conf}%`, 'hsl(150 62% 32%)', best.channel === 'upper');
-    $('#camHint').textContent = `ตรวจพบตรงกับ ${best.s.name}${modeNote}`;
+  const veryStrong = best.s && best.sim >= 0.62 && best.z >= 5.0 && best.margin >= 1.35 && best.d < 0.46;
+  const verified = best.s && best.sim >= minSim && best.z >= minZ && best.margin >= minMargin && best.d < maxRaw;
+  const ambiguous = best.s && best.z >= 3.2 && best.sim >= 0.40 && !verified;
+
+  if (veryStrong || verified) {
+    // Confidence reflects BOTH ZCA distinctive similarity and Z-score separation
+    const conf = Math.round(Math.max(60, Math.min(99, 55 + best.sim * 42 + Math.min(12, Math.max(0, best.margin) * 4))));
+    const modeNote = isUpper ? ' (จุดเด่นดวงตาและช่วงบน)' : ' (จุดเด่นเฉพาะบุคคล)';
+    drawFaceOverlay(fullBox, det.landmarks, scale, `${best.s._short} · ${conf}%`, 'hsl(150 62% 32%)', isUpper);
+    $('#camHint').textContent = `ยืนยันจุดเด่นตรงกับ ${best.s.name}${modeNote}`;
 
     if (candidate.code === best.s.code) candidate.n++;
     else candidate = { code: best.s.code, n: 1 };
 
     const cool = forceInstant ? 0 : (cooldown.get(best.s.code) || 0);
-    const needed = (strong || forceInstant) ? 1 : 2;
+    const needed = (veryStrong || forceInstant) ? 1 : 2;
     if (candidate.n >= needed && !locked && Date.now() > cool) {
-      const methodLabel = best.channel === 'upper' ? 'สแกนดวงตา/ช่วงบน (โหมดยืดหยุ่น)' : 'สแกนใบหน้าและดวงตา';
+      const methodLabel = isUpper ? 'สแกนจุดเด่นดวงตา/ช่วงบน' : 'สแกนจุดเด่นใบหน้า';
       selectStudent(best.s, { method: methodLabel, confidence: conf, liveDesc: lastLiveFace });
       feedback(true);
       return 'matched';
@@ -1169,11 +1344,19 @@ async function analyzeCurrentFrame(forceInstant = false) {
   }
 
   candidate = { code: null, n: 0 };
-  drawFaceOverlay(fullBox, det.landmarks, scale, 'กำลังวิเคราะห์ช่วงตาและใบหน้า…', 'hsl(197 72% 40%)', injuryMode || lowerOccluded);
+  if (ambiguous) {
+    drawFaceOverlay(fullBox, det.landmarks, scale, 'กำลังแยกจุดเด่นใบหน้า…', 'hsl(36 90% 44%)', isUpper);
+    if (!locked) {
+      $('#camHint').textContent = 'ขยับเข้าใกล้และมองตรงอีกนิดเพื่อแยกจุดเด่นเฉพาะตัว';
+    }
+    return 'ambiguous';
+  }
+
+  drawFaceOverlay(fullBox, det.landmarks, scale, 'ไม่พบในฐานข้อมูล', 'hsl(0 68% 48%)', injuryMode || lowerOccluded);
   if (!locked) {
     $('#camHint').textContent = forceInstant
-      ? 'ยังไม่ตรงกับข้อมูลที่มี — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" ได้'
-      : 'มองกล้องตรงๆ หรือกดปุ่มรูปพลาสเตอร์เพื่อเปิดโหมดผู้ป่วยบาดเจ็บ/แมสก์';
+      ? 'ไม่ตรงกับนักเรียนในระบบ — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" หรือเพิ่มนักเรียนใหม่ในแอดมิน'
+      : 'ไม่พบรายชื่อที่ตรงกัน (ฐานข้อมูลปัจจุบันมี ม.6 · ใช้ช่องค้นหาด้านล่างได้)';
   }
   return 'unknown';
 }
