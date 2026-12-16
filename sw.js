@@ -1,4 +1,4 @@
-const CACHE = 'nurse-room-v11';
+const CACHE = 'nurse-room-v12';
 const PRECACHE = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const PRECACHE = [
   './icons/icon.svg',
   './icons/icon-192.png',
   './lib/face-api.esm.js',
+  './lib/qrcode.mjs',
   './lib/ort/ort.wasm.min.mjs',
   './lib/ort/ort-wasm-simd-threaded.mjs',
   './lib/ort/ort-wasm-simd-threaded.wasm',

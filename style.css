@@ -120,8 +120,11 @@ input[type=search]::-webkit-search-cancel-button { -webkit-appearance: none; }
 .lock-card h1 { font-size: 24px; }
 .lock-card p { margin: 4px 0 0; font-size: 14px; }
 .lock-card form { text-align: left; margin-top: 18px; }
-.lock-card .btn { margin-top: 18px; }
+.lock-card .btn { margin-top: 16px; }
 .lock-card .msg { text-align: center; }
+.lock-divider { display: flex; align-items: center; gap: 10px; margin: 16px 0 0; font-size: 12px; color: var(--muted); }
+.lock-divider::before, .lock-divider::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+.lock-qr-btn { margin-top: 10px !important; }
 .lock-foot { font-size: 12.5px; text-align: center; max-width: 380px; }
 
 /* ===== App shell ===== */
@@ -140,7 +143,18 @@ input[type=search]::-webkit-search-cancel-button { -webkit-appearance: none; }
 .desk-tab .ic { width: 16px; height: 16px; }
 .desk-tab.active { background: var(--surface); color: var(--pri); box-shadow: var(--sh-1); }
 
-.top-actions { display: flex; align-items: center; gap: 6px; }
+.top-actions { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.role-pill { display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 99px; background: var(--pri-soft); color: var(--pri-ink); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.role-pill .ic { width: 14px; height: 14px; color: var(--pri-2); }
+.top-icon-btn { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--line); background: var(--surface); color: var(--ink-2); padding: 5px 10px; border-radius: 99px; font-size: 12.5px; font-weight: 600; white-space: nowrap; transition: background .15s, border-color .15s; }
+.top-icon-btn:hover { background: var(--surface-2); border-color: hsl(173 35% 74%); }
+.top-icon-btn .ic { width: 15px; height: 15px; color: var(--pri-2); }
+.top-icon-btn.logout-btn .ic { color: var(--bad); }
+@media (max-width: 520px) {
+  .role-pill { display: none !important; }
+  .top-icon-btn span { display: none; }
+  .top-icon-btn { padding: 6px 8px; }
+}
 .staff-chip { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--line); background: var(--surface-2); padding: 5px 10px; border-radius: 99px; font-size: 12.5px; font-weight: 600; color: var(--ink-2); max-width: 140px; }
 .staff-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .staff-chip .ic { width: 14px; height: 14px; color: var(--pri-2); }
@@ -553,11 +567,59 @@ dialog[open] { animation: pop .2s var(--ease); }
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
-/* ===== Print Nurse Pass Slip only ===== */
+/* ===== Student Kiosk Mode (Face-Scan ONLY — zero backend/admin/search visible) ===== */
+body.role-student .app { grid-template-rows: var(--top-h) minmax(0, 1fr); }
+body.role-student .tabbar,
+body.role-student .desk-nav,
+body.role-student #searchWrap,
+body.role-student #syncBadge,
+body.role-student #staffChip,
+body.role-student #btnTopQr,
+body.role-student .view-rest,
+body.role-student .view-history,
+body.role-student .view-admin,
+body.role-student #learnFaceBar,
+body.role-student #studentHistoryBar,
+body.role-student #btnEditCurrentOpen,
+body.role-student #btnToggleLandmarks,
+body.role-student #btnPause { display: none !important; }
+
+body.role-student #studentRolePill { display: inline-flex !important; }
+
+@media (min-width: 960px) {
+  body.role-student .layout {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) 430px !important;
+    grid-template-rows: minmax(0, 1fr) !important;
+    grid-template-areas: "scan sheet" !important;
+  }
+  body.role-student .view-scan {
+    grid-area: scan;
+    display: flex !important;
+    height: calc(100dvh - var(--top-h) - 32px) !important;
+    padding: 0;
+  }
+}
+
+/* ===== QR Code Modal ===== */
+.qr-dlg { max-width: 440px; }
+.qr-body { display: grid; gap: 10px; }
+.qr-poster-wrap { display: grid; place-items: center; background: var(--surface-2); border: 1px solid var(--line-2); border-radius: var(--r-lg); padding: 12px; }
+#qrCanvas { width: 100%; max-width: 310px; height: auto; border-radius: 14px; box-shadow: var(--sh-2); display: block; }
+.qr-url-row { display: flex; gap: 8px; align-items: center; }
+.qr-url-row input { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+
+/* ===== Print Nurse Pass Slip or QR Poster ===== */
 @media print {
   body * { visibility: hidden !important; }
-  #passModal, #passModal .pass-slip, #passModal .pass-slip * { visibility: visible !important; }
-  #passModal { position: fixed; inset: 0; width: 100%; max-height: none; box-shadow: none; }
-  #passModal .dlg-head, #passModal .no-print { display: none !important; }
+  #passModal[open], #passModal[open] .pass-slip, #passModal[open] .pass-slip * { visibility: visible !important; }
+  #passModal[open] { position: fixed; inset: 0; width: 100%; max-height: none; box-shadow: none; }
+  #passModal[open] .dlg-head, #passModal[open] .no-print { display: none !important; }
   .pass-slip { border: 1.5px solid #000; margin: 0; }
+
+  #qrModal[open], #qrModal[open] .qr-poster-wrap, #qrModal[open] #qrCanvas { visibility: visible !important; }
+  #qrModal[open] { position: fixed; inset: 0; width: 100%; max-width: none; max-height: none; box-shadow: none; background: #fff; }
+  #qrModal[open] .dlg-head, #qrModal[open] .no-print { display: none !important; }
+  #qrModal[open] .qr-poster-wrap { border: 0; background: #fff; padding: 0; }
+  #qrModal[open] #qrCanvas { max-width: 540px; box-shadow: none; margin: 0 auto; }
 }

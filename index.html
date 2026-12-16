@@ -63,27 +63,35 @@
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
     <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7" rx="1"/><rect x="12" y="6" width="3" height="11" rx="1"/><rect x="17" y="13" width="3" height="4" rx="1"/></symbol>
     <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-qr" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14h1v3h-1z"/><path d="M14 20h3v1h-3z"/><path d="M19 19h2v2h-2z"/></symbol>
   </defs>
 </svg>
 
-<!-- ล็อกหน้าจอ -->
+<!-- หน้าเข้าสู่ระบบ (แยกสิทธิ์ นักเรียน / คุณครู) -->
 <section id="lock" class="lock" aria-labelledby="lockTitle">
   <div class="lock-card">
     <div class="brand-mark lg"><svg><use href="#i-cross"/></svg></div>
     <h1 id="lockTitle">ห้องพยาบาล</h1>
-    <p class="muted">โรงเรียนนิคมวิทยา · ระบบสแกนใบหน้าและบันทึกเข้า-ออก</p>
+    <p class="muted">โรงเรียนนิคมวิทยา · ระบบสแกนใบหน้าเข้า-ออก</p>
     <form id="lockForm" autocomplete="on">
       <label class="field">
-        <span class="field-label">รหัสผ่านเข้าระบบ</span>
-        <span class="input-icon"><svg class="ic"><use href="#i-lock"/></svg>
-          <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="กรอกรหัสผ่าน" required></span>
+        <span class="field-label">ชื่อผู้ใช้</span>
+        <span class="input-icon"><svg class="ic"><use href="#i-user"/></svg>
+          <input id="loginUser" type="text" autocomplete="username" placeholder="เช่น นักเรียน หรือ คุณครู" required></span>
       </label>
-      <label class="switch"><input type="checkbox" id="rememberPin" checked><span class="switch-ui"></span>จดจำบนเครื่องนี้</label>
+      <label class="field" style="margin-top:12px">
+        <span class="field-label">รหัสผ่าน</span>
+        <span class="input-icon"><svg class="ic"><use href="#i-lock"/></svg>
+          <input id="loginPass" type="password" autocomplete="current-password" placeholder="กรอกรหัสผ่าน" required></span>
+      </label>
+      <label class="switch"><input type="checkbox" id="rememberPin" checked><span class="switch-ui"></span>จดจำการเข้าสู่ระบบบนเครื่องนี้</label>
       <button class="btn primary lg block" type="submit" id="btnUnlock">เข้าสู่ระบบ</button>
       <p id="lockMsg" class="msg" role="status"></p>
     </form>
+    <div class="lock-divider"><span>เข้าใช้งานจากเครื่องอื่น</span></div>
+    <button class="btn block lock-qr-btn" type="button" id="btnOpenQrLock"><svg class="ic"><use href="#i-qr"/></svg>แสดง QR Code เข้าเว็บ</button>
   </div>
-  <p class="lock-foot muted">ตรวจจับดวงตาและจุดอ้างอิงใบหน้า 68 จุดบนเครื่องนี้เท่านั้น ไม่ส่งภาพออกไปภายนอก</p>
+  <p class="lock-foot muted">ประมวลผลใบหน้า ArcFace 512 มิติบนเครื่องนี้เท่านั้น ไม่ส่งภาพออกไปภายนอก</p>
 </section>
 
 <!-- แอปหลัก -->
@@ -94,7 +102,7 @@
       <div class="brand-text"><b>ห้องพยาบาล</b><small>โรงเรียนนิคมวิทยา</small></div>
     </div>
 
-    <!-- เมนูสลับโหมดบนจอใหญ่ -->
+    <!-- เมนูสลับโหมดบนจอใหญ่ (เฉพาะคุณครู/เจ้าหน้าที่) -->
     <nav class="desk-nav" aria-label="สลับมุมมองหลัก">
       <button class="desk-tab active" data-desk="home" type="button"><svg class="ic"><use href="#i-scan"/></svg>หน้าสแกน</button>
       <button class="desk-tab" data-desk="history" type="button"><svg class="ic"><use href="#i-list"/></svg>ประวัติและรายละเอียด</button>
@@ -102,9 +110,12 @@
     </nav>
 
     <div class="top-actions">
-      <button id="staffChip" class="staff-chip hidden" type="button" title="ผู้บันทึกปัจจุบัน"><svg class="ic"><use href="#i-user"/></svg><span></span></button>
+      <span id="studentRolePill" class="role-pill hidden"><svg class="ic"><use href="#i-scan"/></svg>โหมดนักเรียน · สแกนหน้าเท่านั้น</span>
+      <button id="btnTopQr" class="top-icon-btn" type="button" title="QR Code เข้าเว็บ"><svg class="ic"><use href="#i-qr"/></svg><span>QR เว็บ</span></button>
+      <button id="staffChip" class="staff-chip hidden" type="button" title="ผู้ใช้งานปัจจุบัน"><svg class="ic"><use href="#i-user"/></svg><span></span></button>
       <button id="syncBadge" class="sync" type="button" title="สถานะการเชื่อม Google Sheets"><svg class="ic"><use href="#i-cloud"/></svg><span>—</span></button>
       <span id="clock" class="clock"></span>
+      <button id="btnTopLogout" class="top-icon-btn logout-btn" type="button" title="ออกจากระบบ / สลับบัญชี"><svg class="ic"><use href="#i-logout"/></svg><span>ออก</span></button>
     </div>
   </header>
 
@@ -282,28 +293,45 @@
           </div>
         </div>
 
-        <!-- แท็บย่อย 3: บัญชีแอดมินและเจ้าหน้าที่ -->
+        <!-- แท็บย่อย 3: บัญชีคุณครูและนักเรียน -->
         <div class="apane" data-apane="accounts">
           <div class="admin-card">
-            <h3>บัญชีผู้ใช้งานในระบบ</h3>
-            <p class="muted sm">เพิ่มบัญชีแอดมินหรือครูเวรได้ไม่จำกัด เพื่อสลับผู้บันทึกอัตโนมัติ</p>
+            <h3>บัญชีสำหรับนักเรียน (โหมดสแกนหน้าอย่างเดียว)</h3>
+            <p class="muted sm">เมื่อเข้าสู่ระบบด้วยบัญชีนี้ จะเห็นเฉพาะหน้าสแกนใบหน้า ไม่เห็นหลังบ้าน ประวัติ หรือช่องค้นหารายชื่อ</p>
+            <div class="acc-row">
+              <div>
+                <b>ชื่อผู้ใช้: <span id="studentAccUserLabel">นักเรียน</span></b>
+                <span class="tag ok" style="margin-left:6px">สแกนหน้าเท่านั้น</span>
+                <div class="muted sm" style="margin-top:2px">รหัสผ่านปัจจุบัน: <code id="studentAccPassLabel">12345678</code></div>
+              </div>
+              <div class="row-btns" style="margin:0">
+                <button type="button" class="btn xs" id="btnEditStudentPass">เปลี่ยนรหัสนักเรียน</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="admin-card">
+            <h3>บัญชีคุณครู / แอดมิน (เข้าถึงหลังบ้านได้)</h3>
+            <p class="muted sm">เพิ่มชื่อผู้ใช้และรหัสผ่านของคุณครูได้ไม่จำกัด เพื่อล็อกอินเข้าใช้งานหลังบ้านและบันทึกชื่อผู้บันทึกอัตโนมัติ</p>
             <div id="adminAccountList" class="account-list"></div>
           </div>
 
           <div class="admin-card">
-            <h3>สร้างบัญชีใหม่</h3>
+            <h3>สร้างบัญชีคุณครูใหม่</h3>
             <form id="addAccountForm" class="grid-form">
-              <label class="field"><span class="field-label">ชื่อผู้ใช้งาน</span>
-                <input id="accName" class="input" placeholder="เช่น ครูสมศรี ห้องพยาบาล" required></label>
-              <label class="field"><span class="field-label">บทบาท</span>
+              <label class="field"><span class="field-label">ชื่อผู้ใช้ (สำหรับล็อกอิน)</span>
+                <input id="accUser" class="input" placeholder="เช่น ครูสมศรี" required></label>
+              <label class="field"><span class="field-label">ชื่อแสดงผล / ผู้บันทึก</span>
+                <input id="accName" class="input" placeholder="เช่น ครูสมศรี ใจดี" required></label>
+              <label class="field"><span class="field-label">สิทธิ์การใช้งาน</span>
                 <select id="accRole" class="input">
-                  <option value="admin">แอดมิน (จัดการได้ทั้งหมด)</option>
-                  <option value="staff">เจ้าหน้าที่ / ครูเวร (บันทึกเข้า-ออก)</option>
+                  <option value="admin">คุณครูแอดมิน (จัดการได้ทั้งหมด)</option>
+                  <option value="staff">ครูเวร / เจ้าหน้าที่ (ดูประวัติและบันทึกเข้า-ออก)</option>
                 </select></label>
-              <label class="field"><span class="field-label">รหัส PIN (ตัวเลข 4–8 หลัก)</span>
-                <input id="accPin" class="input" type="password" inputmode="numeric" minlength="4" maxlength="8" placeholder="เช่น 2569" required></label>
-              <div class="align-end">
-                <button class="btn primary block" type="submit"><svg class="ic"><use href="#i-plus"/></svg>สร้างบัญชี</button>
+              <label class="field"><span class="field-label">รหัสผ่าน (4–16 ตัวอักษรหรือตัวเลข)</span>
+                <input id="accPin" class="input" type="password" minlength="4" maxlength="16" placeholder="ตั้งรหัสผ่าน" required></label>
+              <div class="align-end span2">
+                <button class="btn primary block" type="submit"><svg class="ic"><use href="#i-plus"/></svg>สร้างบัญชีคุณครู</button>
               </div>
             </form>
           </div>
@@ -311,6 +339,14 @@
 
         <!-- แท็บย่อย 4: ตั้งค่าระบบและ Google Sheets -->
         <div class="apane" data-apane="system">
+          <div class="admin-card">
+            <h3>QR Code เข้าเว็บไซต์ (สำหรับแปะหน้าห้องพยาบาล)</h3>
+            <p class="muted sm">เปิดดู บันทึกเป็นรูป PNG หรือพิมพ์ป้าย QR Code พร้อมชื่อผู้ใช้และรหัสผ่านของนักเรียนได้ทันที</p>
+            <div class="row-btns">
+              <button class="btn sm primary" type="button" id="btnOpenQrAdmin"><svg class="ic"><use href="#i-qr"/></svg>เปิด QR Code เข้าเว็บ</button>
+            </div>
+          </div>
+
           <div class="admin-card">
             <h3>เชื่อมต่อ Google Sheets</h3>
             <label class="field"><span class="field-label">URL ของ Google Apps Script (ลงท้ายด้วย /exec)</span>
@@ -594,6 +630,33 @@
         <button class="btn primary" type="submit"><svg class="ic"><use href="#i-save"/></svg>นำเข้ารายชื่อเข้าสู่ระบบ</button>
       </div>
     </form>
+  </div>
+</dialog>
+
+<!-- โมดัล QR Code เข้าเว็บไซต์ -->
+<dialog id="qrModal" aria-labelledby="qrModalTitle">
+  <div class="dlg-box qr-dlg">
+    <div class="dlg-head">
+      <h2 id="qrModalTitle">QR Code เข้าใช้งานระบบห้องพยาบาล</h2>
+      <button class="icon-btn" id="btnCloseQr" type="button" aria-label="ปิด"><svg class="ic"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="dlg-body qr-body">
+      <div class="qr-poster-wrap">
+        <canvas id="qrCanvas" width="640" height="820" aria-label="QR Code เข้าเว็บไซต์ห้องพยาบาล"></canvas>
+      </div>
+      <div class="qr-url-row no-print">
+        <input id="qrUrlInput" class="input sm-input" type="text" readonly>
+        <button class="btn sm" type="button" id="btnCopyQrUrl"><svg class="ic"><use href="#i-copy"/></svg>คัดลอกลิงก์</button>
+      </div>
+      <label class="switch no-print" style="margin-top:10px">
+        <input type="checkbox" id="qrShowCreds" checked>
+        <span class="switch-ui"></span>แสดงชื่อผู้ใช้และรหัสผ่านนักเรียนบนป้าย QR (นักเรียน / 12345678)
+      </label>
+      <div class="dlg-foot no-print">
+        <button class="btn sm" type="button" id="btnPrintQr"><svg class="ic"><use href="#i-printer"/></svg>พิมพ์ป้าย QR</button>
+        <button class="btn sm primary" type="button" id="btnDownloadQr"><svg class="ic"><use href="#i-download"/></svg>ดาวน์โหลดภาพ PNG</button>
+      </div>
+    </div>
   </div>
 </dialog>
 

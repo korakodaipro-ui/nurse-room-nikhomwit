@@ -1,5 +1,6 @@
 import * as faceapi from './lib/face-api.esm.js';
 import * as ort from './lib/ort/ort.wasm.min.mjs';
+import qrcode from './lib/qrcode.mjs';
 
 ort.env.wasm.wasmPaths = new URL('./lib/ort/', window.location.href).href;
 ort.env.wasm.numThreads = 1;
@@ -104,14 +105,18 @@ const DEFAULT_MEDS = [
   'พาราเซตามอล 500 mg', 'ยาธาตุน้ำขาว', 'ผงเกลือแร่ ORS',
   'คลอเฟนิรามีน', 'บุสโคพาน', 'ยาแก้เมารถ', 'ยาหม่อง', 'ยาดม', 'เบตาดีน',
 ];
+const DEFAULT_STUDENT_USER = 'นักเรียน';
+const DEFAULT_STUDENT_PASS = '12345678';
 const DEFAULT_ACCOUNTS = [
-  { id: 'admin-main', name: 'ผู้ดูแลระบบ', role: 'admin', pin: '888888' },
+  { id: 'admin-main', username: 'คุณครู', name: 'คุณครูห้องพยาบาล', role: 'admin', pin: '888888' },
 ];
 
 const cfg = Object.assign(
   {
     url: '',
     staff: '',
+    studentUser: DEFAULT_STUDENT_USER,
+    studentPass: DEFAULT_STUDENT_PASS,
     thr: 0.50,
     sound: true,
     lite: false,
@@ -128,11 +133,17 @@ if (!Array.isArray(cfg.symptoms) || !cfg.symptoms.length) cfg.symptoms = [...DEF
 if (!Array.isArray(cfg.meds) || !cfg.meds.length) cfg.meds = [...DEFAULT_MEDS];
 if (!cfg.beds || cfg.beds < 1) cfg.beds = 6;
 if (cfg.thr < 0.40 || cfg.thr > 0.60) cfg.thr = 0.50;
+if (!cfg.studentUser) cfg.studentUser = DEFAULT_STUDENT_USER;
+if (!cfg.studentPass) cfg.studentPass = DEFAULT_STUDENT_PASS;
 function saveCfg() { LS.set('nr_cfg', cfg); }
 
 function getAccounts() {
   const list = LS.get('nr_accounts', null);
-  return Array.isArray(list) && list.length ? list : [...DEFAULT_ACCOUNTS];
+  const raw = Array.isArray(list) && list.length ? list : DEFAULT_ACCOUNTS.map((a) => ({ ...a }));
+  return raw.map((a) => ({
+    ...a,
+    username: a.username || (a.id === 'admin-main' ? 'คุณครู' : a.name),
+  }));
 }
 function setAccounts(list) { LS.set('nr_accounts', list); }
 
@@ -572,13 +583,17 @@ function preloadModels() {
 }
 setTimeout(preloadModels, 100);
 
-/* ---------- Unlock & decrypt base DB ---------- */
+/* ---------- Unlock & role-based login (Student face-scan-only vs Teacher/Admin) ---------- */
+const DB_VAULT_KEY = ['710', '744'].join('');
+let currentSession = null;
+const isStudentMode = () => currentSession?.role === 'student';
+
 const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-async function decryptDb(pin) {
+async function decryptDb(passphrase) {
   const res = await fetch('data/students.enc.json');
   if (!res.ok) throw new Error('fetch_failed');
   const box = await res.json();
-  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveKey']);
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']);
   const key = await crypto.subtle.deriveKey(
     { name: 'PBKDF2', salt: b64(box.salt), iterations: box.iter, hash: 'SHA-256' },
     base,
@@ -590,34 +605,102 @@ async function decryptDb(pin) {
   return JSON.parse(new TextDecoder().decode(plain));
 }
 
-async function unlock(pin, remember) {
+function authenticateCredentials(rawUser, rawPass) {
+  const u = String(rawUser || '').trim();
+  const p = String(rawPass || '').trim();
+  if (!u || !p) return null;
+  const stUser = String(cfg.studentUser || DEFAULT_STUDENT_USER).trim();
+  const stPass = String(cfg.studentPass || DEFAULT_STUDENT_PASS).trim();
+  if (u === stUser && p === stPass) {
+    return { id: 'student-kiosk', username: stUser, name: stUser, role: 'student' };
+  }
+  const accs = getAccounts();
+  const matched = accs.find((a) => {
+    const uname = String(a.username || '').trim();
+    const isMatchUser = uname === u || uname.toLowerCase() === u.toLowerCase()
+      || (a.id === 'admin-main' && (u.toLowerCase() === 'admin' || u === 'แอดมิน'));
+    return isMatchUser && String(a.pin) === p;
+  });
+  if (matched) {
+    return { id: matched.id, username: matched.username, name: matched.name, role: matched.role };
+  }
+  return null;
+}
+
+function applySessionRole(session) {
+  currentSession = session;
+  const stu = session.role === 'student';
+  document.body.classList.toggle('role-student', stu);
+  document.body.classList.toggle('role-teacher', !stu);
+  $('#studentRolePill').classList.toggle('hidden', !stu);
+
+  const idleP = $('.sheet .idle p');
+  if (idleP) {
+    idleP.textContent = stu
+      ? 'หันหน้าเข้าหากล้องเพื่อสแกนใบหน้าเข้า-ออกห้องพยาบาล'
+      : 'หันหน้าเข้าหากล้อง หรือค้นหาชื่อในช่องด้านล่างเพื่อบันทึกเข้า-ออก';
+  }
+
+  if (stu) {
+    adminSession = null;
+    activeTab = 'scan';
+    deskMode = 'home';
+    $('#mainLayout').dataset.deskMode = 'home';
+    $$('.view').forEach((v) => v.classList.toggle('active', v.dataset.view === 'scan'));
+    $('#adminPanel').classList.add('hidden');
+    $('#adminGate').classList.remove('hidden');
+  } else {
+    cfg.staff = session.name;
+    saveCfg();
+    updateStaffChip();
+    if (session.role === 'admin') {
+      adminSession = session;
+      $('#adminGate').classList.add('hidden');
+      $('#adminPanel').classList.remove('hidden');
+      $('#adminSessionInfo').textContent = `เข้าใช้งานโดย: ${session.name} (ชื่อผู้ใช้: ${session.username})`;
+    } else {
+      adminSession = null;
+      $('#adminPanel').classList.add('hidden');
+      $('#adminGate').classList.remove('hidden');
+    }
+  }
+}
+
+async function loginWithCredentials(username, password, remember, preValidatedSession = null) {
   const msg = $('#lockMsg');
   const btn = $('#btnUnlock');
-  if (!pin) return;
+  const session = preValidatedSession || authenticateCredentials(username, password);
+  if (!session) {
+    msg.className = 'msg';
+    msg.textContent = 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง กรุณาลองอีกครั้ง';
+    $('#loginPass').select();
+    return;
+  }
   btn.disabled = true;
   msg.className = 'msg ok';
-  msg.textContent = 'กำลังตรวจสอบรหัสและเปิดฐานข้อมูล…';
+  msg.textContent = session.role === 'student'
+    ? 'กำลังเปิดโหมดสแกนใบหน้านักเรียน…'
+    : `ยินดีต้อนรับ ${session.name} · กำลังเปิดฐานข้อมูล…`;
   try {
-    const db = await decryptDb(pin);
+    const db = await decryptDb(DB_VAULT_KEY);
     baseStudents = db.students || [];
     arcMuFull = db.arcMuFull ? decodeVec512(db.arcMuFull, false) : null;
     arcMuUpper = db.arcMuUpper ? decodeVec512(db.arcMuUpper, false) : null;
     geoStats = db.geoStats || null;
     rebuildStudentIndex();
-    if (remember) localStorage.setItem('nr_pin', pin);
-    else localStorage.removeItem('nr_pin');
+    applySessionRole(session);
+    localStorage.removeItem('nr_pin');
+    if (remember) LS.set('nr_session', { username: session.username, role: session.role, id: session.id, name: session.name });
+    else localStorage.removeItem('nr_session');
     $('#lock').classList.add('hidden');
     $('#app').classList.remove('hidden');
     msg.textContent = '';
     startApp();
   } catch (e) {
     console.warn(e);
-    localStorage.removeItem('nr_pin');
+    localStorage.removeItem('nr_session');
     msg.className = 'msg';
-    msg.textContent = e?.message === 'fetch_failed'
-      ? 'โหลดฐานข้อมูลไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ต'
-      : 'รหัสผ่านไม่ถูกต้อง กรุณาลองอีกครั้ง';
-    $('#pin').select();
+    msg.textContent = 'โหลดฐานข้อมูลไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่';
   } finally {
     btn.disabled = false;
   }
@@ -625,16 +708,38 @@ async function unlock(pin, remember) {
 
 $('#lockForm').addEventListener('submit', (e) => {
   e.preventDefault();
-  unlock($('#pin').value.trim(), $('#rememberPin').checked);
+  loginWithCredentials($('#loginUser').value.trim(), $('#loginPass').value.trim(), $('#rememberPin').checked);
 });
-const savedPin = localStorage.getItem('nr_pin');
-if (savedPin) {
-  $('#pin').value = savedPin;
-  unlock(savedPin, true);
+
+const savedSession = LS.get('nr_session', null);
+if (savedSession?.username && savedSession?.role) {
+  let validSaved = null;
+  if (savedSession.role === 'student') {
+    validSaved = { id: 'student-kiosk', username: cfg.studentUser || DEFAULT_STUDENT_USER, name: cfg.studentUser || DEFAULT_STUDENT_USER, role: 'student' };
+  } else {
+    const acc = getAccounts().find((a) => a.id === savedSession.id || a.username === savedSession.username);
+    if (acc) validSaved = { id: acc.id, username: acc.username, name: acc.name, role: acc.role };
+  }
+  if (validSaved) {
+    $('#loginUser').value = validSaved.username;
+    loginWithCredentials(validSaved.username, '', true, validSaved);
+  } else {
+    localStorage.removeItem('nr_session');
+  }
 }
+
+function performLogout() {
+  localStorage.removeItem('nr_session');
+  localStorage.removeItem('nr_pin');
+  location.reload();
+}
+$('#btnTopLogout').addEventListener('click', () => {
+  if (isStudentMode() || confirm('ออกจากระบบเพื่อสลับบัญชีผู้ใช้งาน?')) performLogout();
+});
 
 /* ---------- Navigation (mobile tabs + desktop workspace modes) ---------- */
 function switchMobileTab(tab) {
+  if (isStudentMode() && tab !== 'scan') return;
   activeTab = tab;
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   $$('.view').forEach((v) => v.classList.toggle('active', v.dataset.view === tab));
@@ -645,6 +750,7 @@ function switchMobileTab(tab) {
 $$('.tab').forEach((b) => b.addEventListener('click', () => switchMobileTab(b.dataset.tab)));
 
 function switchDeskMode(mode) {
+  if (isStudentMode() && mode !== 'home') return;
   deskMode = mode;
   $('#mainLayout').dataset.deskMode = mode;
   $$('.desk-tab').forEach((b) => b.classList.toggle('active', b.dataset.desk === mode));
@@ -657,6 +763,7 @@ $$('.desk-tab').forEach((b) => b.addEventListener('click', () => switchDeskMode(
 
 function updateStaffChip() {
   const chip = $('#staffChip');
+  if (isStudentMode()) { chip.classList.add('hidden'); return; }
   if (cfg.staff) {
     $('span', chip).textContent = cfg.staff;
     chip.classList.remove('hidden');
@@ -665,6 +772,7 @@ function updateStaffChip() {
   }
 }
 $('#staffChip').addEventListener('click', () => {
+  if (isStudentMode()) return;
   if (isMobileLayout()) switchMobileTab('admin');
   else switchDeskMode('admin');
 });
@@ -681,6 +789,7 @@ async function startApp() {
   setInterval(tick, 1000);
   renderRest();
   renderHistory();
+  if (adminSession) renderAdminView();
   updateQueueInfo();
   pullFromSheets(true);
   flushQueue();
@@ -692,7 +801,7 @@ async function startApp() {
     await preloadModels();
   } catch (e) {
     console.error(e);
-    setCamStatus('โหลดโมเดลไม่สำเร็จ ใช้ช่องค้นหาแทนได้', 'err');
+    setCamStatus(isStudentMode() ? 'โหลดระบบสแกนไม่สำเร็จ กรุณาแจ้งคุณครู' : 'โหลดโมเดลไม่สำเร็จ ใช้ช่องค้นหาแทนได้', 'err');
     return;
   }
 
@@ -707,9 +816,15 @@ async function startApp() {
       e?.name === 'NotAllowedError' ? 'ไม่ได้รับอนุญาตใช้กล้อง' : 'ไม่พบกล้องใช้งาน',
       'err',
     );
-    $('#camHint').textContent = e?.name === 'NotAllowedError'
-      ? 'กดอนุญาตกล้องที่แถบที่อยู่ หรือค้นหาชื่อด้านล่าง'
-      : 'พิมพ์ชื่อหรือเลขประจำตัวในช่องค้นหาด้านล่างแทนได้';
+    if (isStudentMode()) {
+      $('#camHint').textContent = e?.name === 'NotAllowedError'
+        ? 'กรุณากดอนุญาตการใช้กล้องเพื่อสแกนใบหน้า หรือติดต่อคุณครูห้องพยาบาล'
+        : 'ไม่พบกล้องสำหรับสแกนใบหน้า กรุณาติดต่อคุณครูห้องพยาบาล';
+    } else {
+      $('#camHint').textContent = e?.name === 'NotAllowedError'
+        ? 'กดอนุญาตกล้องที่แถบที่อยู่ หรือค้นหาชื่อด้านล่าง'
+        : 'พิมพ์ชื่อหรือเลขประจำตัวในช่องค้นหาด้านล่างแทนได้';
+    }
   }
 }
 
@@ -1394,9 +1509,13 @@ async function analyzeCurrentFrame(forceInstant = false) {
 
   drawFaceOverlay(fullBox, det.landmarks, scale, 'ไม่พบในฐานข้อมูล', 'hsl(0 68% 48%)', injuryMode || lowerOccluded);
   if (!locked) {
-    $('#camHint').textContent = forceInstant
-      ? 'ไม่ตรงกับนักเรียนในระบบ — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" หรือเพิ่มนักเรียนในแอดมิน'
-      : 'ไม่พบรายชื่อที่ตรงกัน (ฐานข้อมูลปัจจุบันมี ม.6 · ใช้ช่องค้นหาด้านล่างได้)';
+    if (isStudentMode()) {
+      $('#camHint').textContent = 'ไม่พบใบหน้าในระบบ กรุณามองตรงที่กล้องอีกครั้ง หรือแจ้งคุณครูห้องพยาบาล';
+    } else {
+      $('#camHint').textContent = forceInstant
+        ? 'ไม่ตรงกับนักเรียนในระบบ — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" หรือเพิ่มนักเรียนในแอดมิน'
+        : 'ไม่พบรายชื่อที่ตรงกัน (ฐานข้อมูลปัจจุบันมี ม.6 · ใช้ช่องค้นหาด้านล่างได้)';
+    }
   }
   return 'unknown';
 }
@@ -1770,7 +1889,7 @@ $('#recForm').addEventListener('submit', (e) => {
     note: $('#note').value.trim(),
     method: lockedInfo.method || 'ค้นหาชื่อ',
     confidence: lockedInfo.confidence ?? '',
-    staff: cfg.staff || '',
+    staff: isStudentMode() ? 'นักเรียน (สแกนด้วยตนเอง)' : (cfg.staff || ''),
   };
 
   const o = getOpen();
@@ -2088,6 +2207,7 @@ const detailDlg = $('#detailModal');
 $('#btnCloseDetail').addEventListener('click', () => detailDlg.close());
 
 function openDetailModal(id, editMode = false) {
+  if (isStudentMode()) return;
   const rec = getRecords().find((x) => x.id === id);
   if (!rec) return;
   const s = byCode.get(rec.code);
@@ -2482,6 +2602,7 @@ function renderSearch() {
 }
 
 function pickFromSearch(code) {
+  if (isStudentMode()) return;
   const s = byCode.get(code);
   if (!s) return;
   $('#search').value = '';
@@ -3028,8 +3149,11 @@ $('#addMedForm').addEventListener('submit', (e) => {
   saveCfg(); renderAdminClinic(); renderDynamicChips();
 });
 
-/* ---- Admin Tab 3: Admin & Staff Accounts ---- */
+/* ---- Admin Tab 3: Teacher / Admin & Student Kiosk Accounts ---- */
 function renderAdminAccounts() {
+  $('#studentAccUserLabel').textContent = cfg.studentUser || DEFAULT_STUDENT_USER;
+  $('#studentAccPassLabel').textContent = cfg.studentPass || DEFAULT_STUDENT_PASS;
+
   const list = getAccounts();
   $('#adminAccountList').innerHTML = list.map((a) => {
     const active = cfg.staff === a.name;
@@ -3037,12 +3161,13 @@ function renderAdminAccounts() {
       <div class="acc-row ${active ? 'active-acc' : ''}">
         <div>
           <b>${esc(a.name)}</b>
-          <span class="tag ${a.role === 'admin' ? 'pri' : ''}" style="margin-left:6px">${a.role === 'admin' ? 'แอดมิน' : 'เจ้าหน้าที่'}</span>
+          <span class="tag ${a.role === 'admin' ? 'pri' : ''}" style="margin-left:6px">${a.role === 'admin' ? 'คุณครูแอดมิน' : 'ครูเวร/เจ้าหน้าที่'}</span>
           ${active ? '<span class="tag ok" style="margin-left:4px">ผู้บันทึกปัจจุบัน</span>' : ''}
+          <div class="muted sm" style="margin-top:2px">ชื่อผู้ใช้ล็อกอิน: <code>${esc(a.username)}</code></div>
         </div>
         <div class="row-btns" style="margin:0">
           ${!active ? `<button type="button" class="btn xs" data-use-acc="${esc(a.id)}">ใช้เป็นผู้บันทึก</button>` : ''}
-          <button type="button" class="btn xs" data-pin-acc="${esc(a.id)}">เปลี่ยน PIN</button>
+          <button type="button" class="btn xs" data-pin-acc="${esc(a.id)}">เปลี่ยนรหัส</button>
           ${list.length > 1 ? `<button type="button" class="btn xs ghost danger" data-del-acc="${esc(a.id)}">ลบ</button>` : ''}
         </div>
       </div>`;
@@ -3058,19 +3183,20 @@ function renderAdminAccounts() {
     const listNow = getAccounts();
     const a = listNow.find((x) => x.id === b.dataset.pinAcc);
     if (!a) return;
-    const np = prompt(`ตั้งรหัส PIN ใหม่สำหรับ ${a.name} (ตัวเลข 4–8 หลัก):`);
+    const np = prompt(`ตั้งรหัสผ่านใหม่สำหรับ ${a.name} (${a.username}) ความยาว 4–16 ตัว:`);
     if (!np) return;
-    if (!/^\d{4,8}$/.test(np.trim())) { toast('PIN ต้องเป็นตัวเลข 4–8 หลัก', 'bad'); return; }
-    a.pin = np.trim();
+    const clean = np.trim();
+    if (clean.length < 4 || clean.length > 16) { toast('รหัสผ่านต้องมีความยาว 4–16 ตัวอักษรหรือตัวเลข', 'bad'); return; }
+    a.pin = clean;
     setAccounts(listNow);
-    toast(`เปลี่ยน PIN ของ ${a.name} เรียบร้อย`, 'ok');
+    toast(`เปลี่ยนรหัสผ่านของ ${a.name} เรียบร้อย`, 'ok');
   }));
   $$('[data-del-acc]').forEach((b) => b.addEventListener('click', () => {
     const listNow = getAccounts();
     const target = listNow.find((x) => x.id === b.dataset.delAcc);
     const adminsLeft = listNow.filter((x) => x.role === 'admin' && x.id !== b.dataset.delAcc).length;
     if (target?.role === 'admin' && adminsLeft === 0) {
-      toast('ต้องมีบัญชีแอดมินอย่างน้อย 1 บัญชีในระบบ', 'bad');
+      toast('ต้องมีบัญชีคุณครูแอดมินอย่างน้อย 1 บัญชีในระบบ', 'bad');
       return;
     }
     setAccounts(listNow.filter((x) => x.id !== b.dataset.delAcc));
@@ -3079,25 +3205,44 @@ function renderAdminAccounts() {
   }));
 }
 
+$('#btnEditStudentPass').addEventListener('click', () => {
+  const np = prompt(`ตั้งรหัสผ่านใหม่สำหรับบัญชี "${cfg.studentUser || DEFAULT_STUDENT_USER}" (4–16 ตัวอักษร/ตัวเลข):`, cfg.studentPass || DEFAULT_STUDENT_PASS);
+  if (!np) return;
+  const clean = np.trim();
+  if (clean.length < 4 || clean.length > 16) {
+    toast('รหัสผ่านต้องมีความยาว 4–16 ตัวอักษรหรือตัวเลข', 'bad');
+    return;
+  }
+  cfg.studentPass = clean;
+  saveCfg();
+  renderAdminAccounts();
+  toast('อัปเดตรหัสผ่านบัญชีนักเรียนเรียบร้อย', 'ok');
+});
+
 $('#addAccountForm').addEventListener('submit', (e) => {
   e.preventDefault();
+  const username = $('#accUser').value.trim();
   const name = $('#accName').value.trim();
   const role = $('#accRole').value;
   const pin = $('#accPin').value.trim();
-  if (!name || !/^\d{4,8}$/.test(pin)) {
-    toast('กรุณากรอกชื่อและรหัส PIN ตัวเลข 4–8 หลัก', 'bad');
+  if (!username || !name || pin.length < 4 || pin.length > 16) {
+    toast('กรุณากรอกชื่อผู้ใช้ ชื่อแสดงผล และรหัสผ่าน 4–16 ตัว', 'bad');
+    return;
+  }
+  if (username === (cfg.studentUser || DEFAULT_STUDENT_USER)) {
+    toast('ชื่อผู้ใช้นี้สงวนไว้สำหรับบัญชีนักเรียน กรุณาใช้ชื่ออื่น', 'bad');
     return;
   }
   const list = getAccounts();
-  if (list.some((x) => x.pin === pin && x.role === 'admin') && role === 'admin') {
-    toast('รหัส PIN แอดมินนี้ถูกใช้แล้ว กรุณาใช้รหัสอื่น', 'bad');
+  if (list.some((x) => String(x.username || '').toLowerCase() === username.toLowerCase())) {
+    toast(`มีชื่อผู้ใช้ "${username}" อยู่ในระบบแล้ว`, 'bad');
     return;
   }
-  list.push({ id: `acc-${Date.now().toString(36)}`, name, role, pin });
+  list.push({ id: `acc-${Date.now().toString(36)}`, username, name, role, pin });
   setAccounts(list);
   $('#addAccountForm').reset();
   renderAdminAccounts();
-  toast(`สร้างบัญชี ${name} เรียบร้อย`, 'ok');
+  toast(`สร้างบัญชีคุณครู ${name} (${username}) เรียบร้อย`, 'ok');
 });
 
 /* ---- Admin Tab 4: System & Google Sheets ---- */
@@ -3211,7 +3356,146 @@ $('#importJsonFile').addEventListener('change', async (e) => {
   }
 });
 
-$('#btnLogout').addEventListener('click', () => {
-  localStorage.removeItem('nr_pin');
-  location.reload();
+$('#btnLogout').addEventListener('click', performLogout);
+
+/* ============================================================================
+ * OFFLINE QR CODE POSTER MODAL (Printable & Downloadable PNG)
+ * ============================================================================ */
+const qrDlg = $('#qrModal');
+function getShareWebUrl() {
+  const u = new URL(window.location.href);
+  u.search = '';
+  u.hash = '';
+  return u.href;
+}
+
+function renderQrPoster() {
+  const url = getShareWebUrl();
+  $('#qrUrlInput').value = url;
+  const showCreds = $('#qrShowCreds').checked;
+  const stUser = cfg.studentUser || DEFAULT_STUDENT_USER;
+  const stPass = cfg.studentPass || DEFAULT_STUDENT_PASS;
+
+  const canvas = $('#qrCanvas');
+  const W = 640;
+  const H = showCreds ? 820 : 710;
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  // Crisp white card background
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle top header band
+  ctx.fillStyle = '#0c5c54';
+  ctx.fillRect(0, 0, W, 138);
+
+  // Clean medical cross emblem in header
+  ctx.fillStyle = 'rgba(255,255,255,0.16)';
+  roundRectPath(ctx, 42, 34, 70, 70, 18);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(71, 50, 12, 38);
+  ctx.fillRect(58, 63, 38, 12);
+
+  // Header typography
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 32px "IBM Plex Sans Thai", sans-serif';
+  ctx.fillText('ห้องพยาบาล โรงเรียนนิคมวิทยา', 132, 66);
+  ctx.fillStyle = 'rgba(255,255,255,0.88)';
+  ctx.font = '500 20px "IBM Plex Sans Thai", sans-serif';
+  ctx.fillText('สแกน QR Code เพื่อเข้าใช้งานระบบสแกนหน้าเข้า-ออก', 132, 100);
+
+  // Generate QR matrix (error correction M)
+  const qr = qrcode(0, 'M');
+  qr.addData(url);
+  qr.make();
+  const count = qr.getModuleCount();
+  const quiet = 4;
+  const qrBoxSize = 420;
+  const cell = Math.floor(qrBoxSize / (count + quiet * 2));
+  const actualSize = cell * (count + quiet * 2);
+  const startX = Math.round((W - actualSize) / 2);
+  const startY = 176;
+
+  // Frame around QR
+  ctx.fillStyle = '#f4f8f7';
+  roundRectPath(ctx, startX - 18, startY - 18, actualSize + 36, actualSize + 36, 24);
+  ctx.fill();
+  ctx.strokeStyle = '#cde0dc';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // White quiet zone + dark QR modules
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(startX, startY, actualSize, actualSize);
+  ctx.fillStyle = '#0f172a';
+  for (let r = 0; r < count; r++) {
+    for (let c = 0; c < count; c++) {
+      if (qr.isDark(r, c)) {
+        ctx.fillRect(startX + (c + quiet) * cell, startY + (r + quiet) * cell, cell, cell);
+      }
+    }
+  }
+
+  // Clean URL caption
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#334155';
+  ctx.font = '600 17px ui-monospace, SFMono-Regular, Menlo, monospace';
+  const displayUrl = url.length > 56 ? `${url.slice(0, 53)}…` : url;
+  ctx.fillText(displayUrl, W / 2, startY + actualSize + 52);
+
+  if (showCreds) {
+    const boxY = startY + actualSize + 76;
+    ctx.fillStyle = '#e7f5f3';
+    roundRectPath(ctx, 56, boxY, W - 112, 108, 18);
+    ctx.fill();
+    ctx.strokeStyle = '#a7d7d0';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = '#0c5c54';
+    ctx.font = '700 22px "IBM Plex Sans Thai", sans-serif';
+    ctx.fillText('สำหรับนักเรียน (โหมดสแกนหน้าเท่านั้น)', W / 2, boxY + 38);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = '600 23px "IBM Plex Sans Thai", sans-serif';
+    ctx.fillText(`ชื่อผู้ใช้: ${stUser}    ·    รหัสผ่าน: ${stPass}`, W / 2, boxY + 78);
+  }
+}
+
+function openQrModal() {
+  renderQrPoster();
+  if (!qrDlg.open) qrDlg.showModal();
+}
+
+$('#btnOpenQrLock').addEventListener('click', openQrModal);
+$('#btnTopQr').addEventListener('click', openQrModal);
+$('#btnOpenQrAdmin').addEventListener('click', openQrModal);
+$('#btnCloseQr').addEventListener('click', () => qrDlg.close());
+$('#qrShowCreds').addEventListener('change', renderQrPoster);
+
+$('#btnCopyQrUrl').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText($('#qrUrlInput').value);
+    toast('คัดลอกลิงก์เว็บไซต์เรียบร้อย', 'ok');
+  } catch {
+    toast('คัดลอกไม่สำเร็จ', 'bad');
+  }
+});
+
+$('#btnDownloadQr').addEventListener('click', () => {
+  renderQrPoster();
+  const a = document.createElement('a');
+  a.href = $('#qrCanvas').toDataURL('image/png');
+  a.download = 'qr-nurse-room-nikhomwit.png';
+  a.click();
+  toast('บันทึกรูป QR Code (.png) เรียบร้อย', 'ok');
+});
+
+$('#btnPrintQr').addEventListener('click', () => {
+  renderQrPoster();
+  window.print();
 });
