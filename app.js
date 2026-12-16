@@ -7,10 +7,19 @@ ort.env.wasm.numThreads = 1;
 ort.env.wasm.simd = true;
 ort.env.wasm.proxy = false;
 
-/* ---------- PWA service worker ---------- */
+/* ---------- PWA service worker (auto-refresh stale phones cleanly once when a new version activates) ---------- */
 if ('serviceWorker' in navigator) {
+  let swReloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (swReloading || sessionStorage.getItem('nr_sw_reloaded') === 'v23') return;
+    swReloading = true;
+    sessionStorage.setItem('nr_sw_reloaded', 'v23');
+    window.location.reload();
+  });
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js')
+      .then((reg) => { try { reg.update(); } catch { /* ignore */ } })
+      .catch(() => {});
   });
 }
 
@@ -2118,18 +2127,18 @@ function renderFaceHudNow(state) {
   const lw = Math.max(1.35 * dpr, Math.min(cw, ch) / 260);
 
   // Brief futuristic flourish envelope ("โผล่มาโชว์แป๊บเดียวเป็นลูกเล่น"):
-  // - Smooth 180ms fade-in when a face enters -> bright 1.4s biometric wireframe sweep -> gracefully fades to sleek 0.20 ambient
-  // - On identity lock: flashes crisp emerald 1.0 for 360ms -> smoothly fades out as the sheet opens
+  // - Appears IMMEDIATELY at 0.92->1.0 on Frame 1 (never 0!) -> vivid 2.2s scan flourish -> gently fades to 0.22 ambient
+  // - On identity lock: flashes crisp emerald 1.0 for 380ms -> smoothly fades out as the sheet opens
   const now = performance.now();
   let wireAlpha = 1;
   if (isMatched && hudMatchTs) {
     const dtM = now - hudMatchTs;
-    wireAlpha = dtM < 340 ? 1 : Math.max(0, 1 - (dtM - 340) / 240);
+    wireAlpha = dtM < 380 ? 1 : Math.max(0, 1 - (dtM - 380) / 220);
   } else if (hudFaceAppearTs) {
     const dtA = now - hudFaceAppearTs;
-    if (dtA < 180) wireAlpha = dtA / 180;
-    else if (dtA < 1550) wireAlpha = 1;
-    else wireAlpha = Math.max(0.18, 1 - (dtA - 1550) / 550);
+    if (dtA < 140) wireAlpha = 0.92 + 0.08 * (dtA / 140);
+    else if (dtA < 2200) wireAlpha = 1;
+    else wireAlpha = Math.max(0.22, 1 - (dtA - 2200) / 600);
   }
 
   const pts = rawPts ? rawPts.map((pt) => ({ x: mapX(pt.x), y: mapY(pt.y) })) : null;
@@ -2596,10 +2605,12 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
   }
   const overlayLm = pts106 || det.landmarks;
 
-  // Draw the glowing cyan biometric wireframe IMMEDIATELY before running ArcFace so lines are ALWAYS visible while scanning
+  // Draw the glowing cyan biometric wireframe IMMEDIATELY and yield 1 paint frame (16ms) before WASM ArcFace runs
+  // so single-threaded WASM never prevents the browser from painting the futuristic lines on screen
   if (!isPhoto) {
     const scanTag = arcSess ? 'กำลังสแกนโครงหน้า…' : 'กำลังเปิดระบบจดจำใบหน้า…';
     drawFaceOverlay(fullBox, overlayLm, overlayScale, scanTag, 'hsl(182 88% 36%)', false);
+    await new Promise((r) => requestAnimationFrame(r));
   }
 
   // Stage 0 fast-boot: track live wireframe smoothly while ArcFace 512-d finishes loading in parallel
@@ -2760,12 +2771,12 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
       if (isPhoto) {
         selectStudent(matchedStudent, { method: methodLabel, confidence: conf, liveDesc: matchedLive });
       } else {
-        // Hold glowing emerald lock-on wireframe briefly (340ms) as a crisp flourish before the sheet opens
+        // Hold glowing emerald lock-on wireframe briefly (380ms) as a crisp flourish before the sheet opens
         matchLockPending = true;
         setTimeout(() => {
           matchLockPending = false;
           if (!locked) selectStudent(matchedStudent, { method: methodLabel, confidence: conf, liveDesc: matchedLive });
-        }, 340);
+        }, 380);
       }
       return 'matched';
     }

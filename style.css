@@ -174,9 +174,9 @@ input[type=search]::-webkit-search-cancel-button { -webkit-appearance: none; }
 /* ===== Scan view ===== */
 .view-scan.active { display: flex; flex-direction: column; gap: 10px; overflow: visible; padding-bottom: 12px; }
 .cam { position: relative; flex: 1; min-height: 170px; border-radius: var(--r-lg); overflow: hidden; background: hsl(204 28% 9%); box-shadow: var(--sh-2); isolation: isolate; container-type: size; }
-.cam video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; }
-.cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 3; pointer-events: none; transform: translateZ(0); }
-.cam.mirror video { transform: scaleX(-1); }
+.cam video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; transform: translate3d(0, 0, 0); }
+.cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 5; pointer-events: none; transform: translate3d(0, 0, 1px); }
+.cam.mirror video { transform: scaleX(-1) translate3d(0, 0, 0); }
 .cam.dim video { filter: brightness(.45) saturate(.6); transition: filter .3s; }
 .cam-guide { position: absolute; left: 50%; top: 50%; height: 62%; max-height: 290px; max-width: 76%; height: min(64cqh, 76cqw, 290px); aspect-ratio: 3/4; transform: translate(-50%, -50%); pointer-events: none; transition: opacity .3s; container-type: size; }
 .cam-guide i { position: absolute; width: 32px; height: 32px; border: 2.5px solid hsl(0 0% 100% / .82); }

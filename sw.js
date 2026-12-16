@@ -1,4 +1,4 @@
-const APP_CACHE = 'nurse-room-v22';
+const APP_CACHE = 'nurse-room-v23';
 const MODEL_CACHE = 'nurse-models-v1';
 
 // Keep PRECACHE ultra-small (<1 MB) so updates install instantly without choking mobile 4G
