@@ -11,9 +11,9 @@ ort.env.wasm.proxy = false;
 if ('serviceWorker' in navigator) {
   let swReloading = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (swReloading || sessionStorage.getItem('nr_sw_reloaded') === 'v23') return;
+    if (swReloading || sessionStorage.getItem('nr_sw_reloaded') === 'v24') return;
     swReloading = true;
-    sessionStorage.setItem('nr_sw_reloaded', 'v23');
+    sessionStorage.setItem('nr_sw_reloaded', 'v24');
     window.location.reload();
   });
   window.addEventListener('load', () => {
@@ -2120,37 +2120,66 @@ function renderFaceHudNow(state) {
   const isMatched = String(color).includes('150');
   const isUnknown = String(color).includes('hsl(0');
   const hudAccent = isMatched ? '#2ee89a' : isUnknown ? '#ff5c6c' : '#38f2e6';
-  const hudGlow = isMatched ? 'rgba(46,232,154,0.26)' : isUnknown ? 'rgba(255,92,108,0.24)' : 'rgba(56,242,230,0.28)';
-  const hudMid = isMatched ? 'rgba(46,232,154,0.90)' : isUnknown ? 'rgba(255,92,108,0.85)' : 'rgba(56,242,230,0.90)';
-  const hudSoft = isMatched ? 'rgba(46,232,154,0.20)' : isUnknown ? 'rgba(255,92,108,0.18)' : 'rgba(56,242,230,0.20)';
-  const hudFill = isMatched ? 'rgba(46,232,154,0.12)' : isUnknown ? 'rgba(255,92,108,0.10)' : 'rgba(56,242,230,0.12)';
-  const lw = Math.max(1.35 * dpr, Math.min(cw, ch) / 260);
+  const hudGlow = isMatched ? 'rgba(46,232,154,0.32)' : isUnknown ? 'rgba(255,92,108,0.24)' : 'rgba(56,242,230,0.28)';
+  const hudMid = isMatched ? 'rgba(46,232,154,0.92)' : isUnknown ? 'rgba(255,92,108,0.85)' : 'rgba(56,242,230,0.90)';
+  const hudSoft = isMatched ? 'rgba(46,232,154,0.24)' : isUnknown ? 'rgba(255,92,108,0.18)' : 'rgba(56,242,230,0.20)';
+  const hudFill = isMatched ? 'rgba(46,232,154,0.14)' : isUnknown ? 'rgba(255,92,108,0.10)' : 'rgba(56,242,230,0.12)';
+  const lw = Math.max(1.4 * dpr, Math.min(cw, ch) / 255);
 
-  // Brief futuristic flourish envelope ("โผล่มาโชว์แป๊บเดียวเป็นลูกเล่น"):
-  // - Appears IMMEDIATELY at 0.92->1.0 on Frame 1 (never 0!) -> vivid 2.2s scan flourish -> gently fades to 0.22 ambient
-  // - On identity lock: flashes crisp emerald 1.0 for 380ms -> smoothly fades out as the sheet opens
+  // Match-only biometric animation ("มีอนิเมะชั่นเส้นหน้าแค่ตอนสแกนติดละก็หายไป"):
+  // - Before match: NO face wireframe lines (clean, fast, sleek corner brackets only)
+  // - On match lock (0 -> 480ms):
+  //     0..150ms : crisp top-to-bottom holographic sweep reveal across forehead -> brows -> eyes -> ears -> nose -> mouth -> chin
+  //   150..330ms : glowing emerald lock hold + expanding iris pulse ring
+  //   330..480ms : silky fade-out (1 -> 0) and auto-disappear!
   const now = performance.now();
-  let wireAlpha = 1;
-  if (isMatched && hudMatchTs) {
+  const isLockPhase = Boolean(isMatched && hudMatchTs);
+  const showLockAnim = Boolean(cfg.landmarks && isLockPhase);
+  let wireAlpha = 0;
+  let revealFrac = 1;
+  let pulseFrac = 0;
+  let overallAlpha = 1;
+  if (isLockPhase) {
     const dtM = now - hudMatchTs;
-    wireAlpha = dtM < 380 ? 1 : Math.max(0, 1 - (dtM - 380) / 220);
-  } else if (hudFaceAppearTs) {
-    const dtA = now - hudFaceAppearTs;
-    if (dtA < 140) wireAlpha = 0.92 + 0.08 * (dtA / 140);
-    else if (dtA < 2200) wireAlpha = 1;
-    else wireAlpha = Math.max(0.22, 1 - (dtA - 2200) / 600);
+    if (dtM >= 480) {
+      clearOverlay();
+      return;
+    }
+    if (dtM < 150) {
+      const t = dtM / 150;
+      revealFrac = 1 - (1 - t) * (1 - t); // easeOutQuad sweep
+      wireAlpha = 0.85 + 0.15 * t;
+    } else if (dtM < 330) {
+      revealFrac = 1;
+      wireAlpha = 1;
+      pulseFrac = (dtM - 150) / 180;
+    } else {
+      revealFrac = 1;
+      wireAlpha = Math.max(0, 1 - (dtM - 330) / 150);
+      overallAlpha = wireAlpha;
+    }
   }
 
   const pts = rawPts ? rawPts.map((pt) => ({ x: mapX(pt.x), y: mapY(pt.y) })) : null;
-  const earSign = mirror ? -1 : 1;
 
   ctx.save();
+  ctx.globalAlpha = overallAlpha;
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  if (cfg.landmarks && pts && wireAlpha > 0.02) {
+  if (showLockAnim && pts && wireAlpha > 0.02) {
     ctx.save();
-    ctx.globalAlpha = wireAlpha;
+    ctx.globalAlpha = wireAlpha * overallAlpha;
+    const sweepTop = y - h * 0.28;
+    const sweepBot = y + h * 1.15;
+    const sweepY = sweepTop + (sweepBot - sweepTop) * revealFrac;
+
+    // Vertical top-to-bottom reveal clip during 0..150ms sweep
+    if (revealFrac < 0.995) {
+      ctx.beginPath();
+      ctx.rect(0, 0, cw, sweepY);
+      ctx.clip();
+    }
 
     if (pts.length >= 106) {
       const p = pts;
@@ -2158,7 +2187,6 @@ function renderFaceHudNow(state) {
       const le = p[38], re = p[88];
       const iod = Math.hypot(re.x - le.x, re.y - le.y) || 60;
       const ux = (re.x - le.x) / iod, uy = (re.y - le.y) / iod;
-      // Downward vector from eyes toward nose tip (mirror-safe!)
       let vx = -uy, vy = ux;
       if ((p[86].x - (le.x + re.x) / 2) * vx + (p[86].y - (le.y + re.y) / 2) * vy < 0) {
         vx = -vx; vy = -vy;
@@ -2187,15 +2215,15 @@ function renderFaceHudNow(state) {
       ctx.stroke();
       ctx.restore();
 
-      // 3) Face & jawline silhouette (double-pass neon glow)
+      // 3) Face & jawline silhouette
       buildSmoothPath(ctx, pick(CONTOUR_JAW_EAR), false);
       glowStroke(ctx, lw * 1.15, hudGlow, hudMid);
 
-      // 4) Left & Right Ear contours (note: ux already flips when mirrored, so -1 / +1 stays outward!)
+      // 4) Left & Right Ear contours
       drawEarContour(ctx, p[9], p[11], p[14], -1, ux, uy, vx, vy, iod, lw * 1.2, hudGlow, hudAccent);
       drawEarContour(ctx, p[25], p[27], p[30], +1, ux, uy, vx, vy, iod, lw * 1.2, hudGlow, hudAccent);
 
-      // 5) Full Eyebrows (glowing outline + soft holographic fill)
+      // 5) Full Eyebrows
       ctx.fillStyle = hudFill;
       buildSmoothPath(ctx, pick(CONTOUR_LBROW), true); ctx.fill(); glowStroke(ctx, lw * 1.05, hudGlow, hudAccent);
       buildSmoothPath(ctx, pick(CONTOUR_RBROW), true); ctx.fill(); glowStroke(ctx, lw * 1.05, hudGlow, hudAccent);
@@ -2217,7 +2245,7 @@ function renderFaceHudNow(state) {
       ctx.stroke();
       ctx.restore();
 
-      // 8) Precision Eyes + futuristic iris targeting reticles
+      // 8) Precision Eyes + futuristic iris targeting reticles + lock-on pulse ring
       buildSmoothPath(ctx, pick(CONTOUR_LEYE), true); glowStroke(ctx, lw * 1.15, hudGlow, '#ffffff');
       buildSmoothPath(ctx, pick(CONTOUR_REYE), true); glowStroke(ctx, lw * 1.15, hudGlow, '#ffffff');
 
@@ -2226,6 +2254,12 @@ function renderFaceHudNow(state) {
       ctx.lineWidth = lw * 0.95;
       for (const pupil of [le, re]) {
         ctx.beginPath(); ctx.arc(pupil.x, pupil.y, irisR, 0, Math.PI * 2); ctx.stroke();
+        if (pulseFrac > 0) {
+          ctx.save();
+          ctx.globalAlpha *= (1 - pulseFrac) * 0.85;
+          ctx.beginPath(); ctx.arc(pupil.x, pupil.y, irisR * (1 + pulseFrac * 1.35), 0, Math.PI * 2); ctx.stroke();
+          ctx.restore();
+        }
         ctx.beginPath();
         ctx.moveTo(pupil.x - irisR * 1.45, pupil.y); ctx.lineTo(pupil.x - irisR * 0.72, pupil.y);
         ctx.moveTo(pupil.x + irisR * 0.72, pupil.y); ctx.lineTo(pupil.x + irisR * 1.45, pupil.y);
@@ -2234,7 +2268,7 @@ function renderFaceHudNow(state) {
         ctx.stroke();
       }
 
-      // 9) Key glowing biometric anchor nodes
+      // 9) Glowing biometric anchor nodes
       ctx.fillStyle = '#ffffff';
       const dotR = Math.max(1.8 * dpr, lw * 1.1);
       for (const idx of [38, 88, 86, 49, 104, 52, 61, 9, 14, 25, 30, 0]) {
@@ -2297,6 +2331,12 @@ function renderFaceHudNow(state) {
       ctx.lineWidth = lw * 0.95;
       for (const pupil of [le, re]) {
         ctx.beginPath(); ctx.arc(pupil.x, pupil.y, irisR, 0, Math.PI * 2); ctx.stroke();
+        if (pulseFrac > 0) {
+          ctx.save();
+          ctx.globalAlpha *= (1 - pulseFrac) * 0.85;
+          ctx.beginPath(); ctx.arc(pupil.x, pupil.y, irisR * (1 + pulseFrac * 1.35), 0, Math.PI * 2); ctx.stroke();
+          ctx.restore();
+        }
         ctx.beginPath();
         ctx.moveTo(pupil.x - irisR * 1.45, pupil.y); ctx.lineTo(pupil.x - irisR * 0.72, pupil.y);
         ctx.moveTo(pupil.x + irisR * 0.72, pupil.y); ctx.lineTo(pupil.x + irisR * 1.45, pupil.y);
@@ -2311,27 +2351,22 @@ function renderFaceHudNow(state) {
         ctx.beginPath(); ctx.arc(pt.x, pt.y, dotR, 0, Math.PI * 2); ctx.fill();
       }
     }
-
-    // Holographic scan-beam sweep (visible during initial flourish sweep)
-    if (!isMatched && !isUnknown && wireAlpha > 0.35) {
-      const sweep = 0.5 - 0.5 * Math.cos((now % 1400) / 1400 * Math.PI * 2);
-      const sy = y + h * (0.06 + sweep * 0.88);
-      const bandH = Math.max(12 * dpr, h * 0.11);
-      const grad = ctx.createLinearGradient(0, sy - bandH, 0, sy + bandH);
-      grad.addColorStop(0, 'rgba(56,242,230,0)');
-      grad.addColorStop(0.5, 'rgba(56,242,230,0.24)');
-      grad.addColorStop(1, 'rgba(56,242,230,0)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(x, sy - bandH, w, bandH * 2);
-      ctx.strokeStyle = hudAccent;
-      ctx.lineWidth = lw * 0.95;
-      ctx.beginPath(); ctx.moveTo(x + 6 * dpr, sy); ctx.lineTo(x + w - 6 * dpr, sy); ctx.stroke();
-    }
     ctx.restore();
+
+    // Glowing horizontal laser scan-wave leading edge during 0..150ms sweep reveal
+    if (revealFrac < 0.995) {
+      const bandH = Math.max(16 * dpr, h * 0.14);
+      const grad = ctx.createLinearGradient(0, sweepY - bandH, 0, sweepY + 4 * dpr);
+      grad.addColorStop(0, 'rgba(46,232,154,0)');
+      grad.addColorStop(0.85, 'rgba(46,232,154,0.34)');
+      grad.addColorStop(1, 'rgba(255,255,255,0.85)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(x - 10 * dpr, sweepY - bandH, w + 20 * dpr, bandH + 4 * dpr);
+    }
   }
 
-  // Sleek corner brackets (always crisp)
-  ctx.strokeStyle = isMatched ? color : hudAccent;
+  // Sleek corner brackets
+  ctx.strokeStyle = isMatched ? hudAccent : 'rgba(56,242,230,0.85)';
   ctx.lineWidth = Math.max(2.2 * dpr, lw * 1.35);
   const corners = [
     [x, y + corner, x, y, x + corner, y],
@@ -2364,7 +2399,6 @@ function renderFaceHudNow(state) {
     ctx.fillText(label, px + padX, py + pillH / 2 + 1);
   }
   ctx.restore();
-  void earSign;
 }
 
 function tickHudLoop() {
@@ -2374,7 +2408,7 @@ function tickHudLoop() {
     clearOverlay();
     return;
   }
-  const alpha = 0.42;
+  const alpha = 0.48;
   if (!hudCurrent || !hudCurrent.pts || !hudTarget.pts || hudCurrent.pts.length !== hudTarget.pts.length) {
     hudCurrent = {
       box: { ...hudTarget.box },
@@ -2397,7 +2431,7 @@ function tickHudLoop() {
     hudCurrent.upperFocus = hudTarget.upperFocus;
   }
   renderFaceHudNow(hudCurrent);
-  hudRafId = requestAnimationFrame(tickHudLoop);
+  if (hudTarget) hudRafId = requestAnimationFrame(tickHudLoop);
 }
 
 function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = false) {
@@ -2406,16 +2440,17 @@ function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = fals
     return;
   }
   const now = performance.now();
+  const isMatched = String(color).includes('150');
   if (!hudTarget) {
     hudFaceAppearTs = now;
     hudMatchTs = 0;
   }
-  if (String(color).includes('150') && !hudMatchTs) {
+  if (isMatched && !hudMatchTs) {
     hudMatchTs = now;
-  } else if (!String(color).includes('150')) {
+  } else if (!isMatched) {
     hudMatchTs = 0;
   }
-  const pts = extractScaledPts(pts106OrLm, scale || 1);
+  const pts = isMatched ? extractScaledPts(pts106OrLm, scale || 1) : null;
   hudTarget = {
     box: { x: box.x, y: box.y, width: box.width, height: box.height },
     pts,
@@ -2438,7 +2473,7 @@ function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = fals
     hudCurrent.upperFocus = upperFocus;
   }
   renderFaceHudNow(hudCurrent);
-  if (!hudRafId) hudRafId = requestAnimationFrame(tickHudLoop);
+  if (hudTarget && !hudRafId) hudRafId = requestAnimationFrame(tickHudLoop);
 }
 
 let scanTimer = null;
@@ -2449,6 +2484,7 @@ function scheduleScan(ms) {
 
 function shouldPauseInference() {
   if (!scanning || !cameraReady || !detectorReady || document.hidden) return true;
+  if (matchLockPending || hudMatchTs > 0) return true;
   if ($('#studentModal').open || $('#detailModal').open || $('#passModal').open || $('#bulkModal').open || $('#qrModal').open) return true;
   if (isMobileLayout()) {
     if (activeTab !== 'scan' || locked !== null) return true;
@@ -2553,7 +2589,7 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
   const targetH = srcCanvas.height;
   autoEnhanceOffscreen(srcCtx, targetW, targetH);
 
-  const det = await detectBestFaceOnCanvas(srcCanvas, { forceDual: forceInstant || isPhoto, withExpr: true });
+  const det = await detectBestFaceOnCanvas(srcCanvas, { forceDual: forceInstant || isPhoto, withExpr: !isTouchMobile() });
 
   if (!det) {
     if (!isPhoto) {
@@ -2571,7 +2607,7 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
       prevWideDesc = null;
       prevUpperDesc = null;
       candidate = { code: null, n: 0 };
-      drawFaceOverlay(null);
+      if (!matchLockPending) drawFaceOverlay(null);
       setFaceStatePill('');
       if (!locked) {
         setCamStatus(arcSess ? 'พร้อมสแกนโครงหน้าอัตโนมัติ' : 'ตรวจโครงหน้าแล้ว · กำลังเปิดระบบจดจำ…', 'live');
@@ -2594,9 +2630,24 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
     prevDesc = null;
     prevWideDesc = null;
     prevUpperDesc = null;
-    drawFaceOverlay(fullBox, det.landmarks, overlayScale, 'ขยับเข้ามาใกล้อีกนิด', 'hsl(36 90% 44%)', false);
+    if (!matchLockPending) drawFaceOverlay(fullBox, null, overlayScale, 'ขยับเข้ามาใกล้อีกนิด', 'hsl(36 90% 44%)', false);
     $('#camHint').textContent = 'ขยับใบหน้าเข้ามาใกล้กล้องอีกนิด';
     return 'too_far';
+  }
+
+  // Stage 0 fast-boot: show sleek target brackets while ArcFace 512-d finishes loading in parallel
+  if (!arcSess) {
+    if (!isPhoto && !matchLockPending) {
+      drawFaceOverlay(fullBox, null, overlayScale, 'กำลังเปิดระบบจดจำ…', 'hsl(182 88% 36%)', false);
+    }
+    return 'warming';
+  }
+
+  const sharp = faceSharpness(srcCtx, sb, targetW, targetH);
+  if (!forceInstant && !isPhoto && sharp < 7) {
+    if (!matchLockPending) drawFaceOverlay(fullBox, null, overlayScale, 'นิ่งสักครู่…', 'hsl(36 90% 44%)', false);
+    $('#camHint').textContent = 'หยุดนิ่งสักครู่เพื่อให้ภาพชัด';
+    return 'blurry';
   }
 
   let pts106 = null;
@@ -2604,25 +2655,6 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
     try { pts106 = await detect106FromCanvas(srcCanvas, sb); } catch { pts106 = null; }
   }
   const overlayLm = pts106 || det.landmarks;
-
-  // Draw the glowing cyan biometric wireframe IMMEDIATELY and yield 1 paint frame (16ms) before WASM ArcFace runs
-  // so single-threaded WASM never prevents the browser from painting the futuristic lines on screen
-  if (!isPhoto) {
-    const scanTag = arcSess ? 'กำลังสแกนโครงหน้า…' : 'กำลังเปิดระบบจดจำใบหน้า…';
-    drawFaceOverlay(fullBox, overlayLm, overlayScale, scanTag, 'hsl(182 88% 36%)', false);
-    await new Promise((r) => requestAnimationFrame(r));
-  }
-
-  // Stage 0 fast-boot: track live wireframe smoothly while ArcFace 512-d finishes loading in parallel
-  if (!arcSess) return 'warming';
-
-  const sharp = faceSharpness(srcCtx, sb, targetW, targetH);
-  if (!forceInstant && !isPhoto && sharp < 8) {
-    drawFaceOverlay(fullBox, overlayLm, overlayScale, 'นิ่งสักครู่…', 'hsl(36 90% 44%)', false);
-    $('#camHint').textContent = 'หยุดนิ่งสักครู่เพื่อให้ภาพชัด';
-    return 'blurry';
-  }
-
   const pts5 = pts106 ? get5Pts106(pts106) : get5PtsFrom68(det.landmarks);
   const pts3 = pts106 ? get3Pts106(pts106) : get3PtsFrom68(det.landmarks);
   const analysis = pts106
@@ -2630,7 +2662,7 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
     : analyzeFaceLandmarks(det.landmarks, det.expressions);
 
   if (!isPhoto && analysis?.fullyBlinking && !analysis?.smiling && !forceInstant) {
-    drawFaceOverlay(fullBox, overlayLm, overlayScale, 'กำลังตรวจดวงตา…', 'hsl(197 72% 40%)', false);
+    if (!matchLockPending) drawFaceOverlay(fullBox, null, overlayScale, 'กำลังตรวจดวงตา…', 'hsl(197 72% 40%)', false);
     return 'blink';
   }
 
@@ -2673,7 +2705,7 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
     prevWideDesc = null;
     prevUpperDesc = null;
   }
-  const qWeight = Math.max(0.45, Math.min(0.78, (Math.min(sharp, 80) / 80) * (analysis?.frontalScore || 0.85)));
+  const qWeight = Math.max(0.48, Math.min(0.82, (Math.min(sharp, 80) / 80) * (analysis?.frontalScore || 0.85)));
   let query = sameFacePos && prevDesc ? blendUnitVec(prevDesc, raw, qWeight) : raw;
   if (!isPhoto) {
     prevDesc = Float32Array.from(query);
@@ -2685,30 +2717,13 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
   let liveWideVec = null;
   let liveUpperVec = null;
 
-  const isLandslide = !isPhoto && !lowerOccluded && !mouthActive && best.s && best.cos >= 0.60 && best.z >= 5.1 && best.margin >= 1.8;
+  // Ultra-fast Stage 1 Landslide Lock (1 ONNX pass ~45-65ms): instant lock on clear genuine faces
+  const isLandslide = !isPhoto && !lowerOccluded && best.s && best.cos >= 0.52 && best.z >= 4.65 && best.margin >= 1.35;
 
-  if (!isLandslide && (forceInstant || isPhoto || lowerOccluded || mouthActive || best.cos >= 0.24)) {
-    const rawFlip = await embedArcFaceAligned(srcCanvas, fullPts, fullDst, { flip: true, maskLower: false });
-    let fTTA = query;
-    if (rawFlip) {
-      fTTA = new Float32Array(DIM);
-      let n = 0;
-      for (let i = 0; i < DIM; i++) { const vv = query[i] + rawFlip[i]; fTTA[i] = vv; n += vv * vv; }
-      n = Math.sqrt(n) || 1;
-      for (let i = 0; i < DIM; i++) fTTA[i] /= n;
-    }
-
-    let wVec = wideRefStudentIdx.length
-      ? await embedArcFaceAligned(srcCanvas, fullPts, wideDst, { flip: false, maskLower: false })
-      : null;
-    if (wVec) {
-      if (sameFacePos && prevWideDesc) wVec = blendUnitVec(prevWideDesc, wVec, qWeight);
-      if (!isPhoto) prevWideDesc = Float32Array.from(wVec);
-      liveWideVec = encodeVecQ16(wVec);
-    }
-
+  // Progressive Stage 2 (2x faster on mobile): run minimum extra ONNX passes needed to lock cleanly
+  if (!isLandslide && (forceInstant || isPhoto || lowerOccluded || mouthActive || best.cos >= 0.26)) {
     let uVec = upperRefStudentIdx.length
-      ? await embedArcFaceFlipTTA(srcCanvas, pts3, ARC_DST_UPPER, true)
+      ? await embedArcFaceAligned(srcCanvas, pts3, ARC_DST_UPPER, { flip: false, maskLower: true })
       : null;
     if (uVec) {
       if (sameFacePos && prevUpperDesc) uVec = blendUnitVec(prevUpperDesc, uVec, qWeight);
@@ -2716,14 +2731,54 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
       liveUpperVec = encodeVecQ16(uVec);
     }
 
-    const unified = bestUnifiedMatch(fTTA, wVec, uVec, analysis?.geo || null, {
-      mouthActive,
-      lowerOccluded,
-      squinting,
-    });
-    if (unified.s && (lowerOccluded || mouthActive || isPhoto || unified.z >= best.z - 0.15 || forceInstant)) {
-      best = unified;
-      query = fTTA;
+    // Fast Mask/Injury short-circuit: if rigid 3-pt upper face already locks cleanly, skip extra passes!
+    let fastUpperLocked = false;
+    if (lowerOccluded && uVec) {
+      const uQuick = bestMatch(uVec, analysis?.geo || null, 'upper', { includeMouth: false, includeEyeHeight: !squinting });
+      if (uQuick.s && uQuick.cos >= 0.44 && uQuick.z >= 4.10 && uQuick.margin >= 1.05) {
+        best = uQuick;
+        fastUpperLocked = true;
+      }
+    }
+
+    if (!fastUpperLocked) {
+      let wVec = wideRefStudentIdx.length
+        ? await embedArcFaceAligned(srcCanvas, fullPts, wideDst, { flip: false, maskLower: false })
+        : null;
+      if (wVec) {
+        if (sameFacePos && prevWideDesc) wVec = blendUnitVec(prevWideDesc, wVec, qWeight);
+        if (!isPhoto) prevWideDesc = Float32Array.from(wVec);
+        liveWideVec = encodeVecQ16(wVec);
+      }
+
+      let fVec = query;
+      let unified = bestUnifiedMatch(fVec, wVec, uVec, analysis?.geo || null, {
+        mouthActive,
+        lowerOccluded,
+        squinting,
+      });
+
+      // Only pay for extra Flip-TTA pass when borderline or on explicit Snap/Photo Scan
+      if (forceInstant || isPhoto || (unified.s && unified.cos >= 0.34 && (unified.cos < 0.44 || unified.z < 4.1 || unified.margin < 0.95))) {
+        const rawFlip = await embedArcFaceAligned(srcCanvas, fullPts, fullDst, { flip: true, maskLower: false });
+        if (rawFlip) {
+          fVec = new Float32Array(DIM);
+          let n = 0;
+          for (let i = 0; i < DIM; i++) { const vv = query[i] + rawFlip[i]; fVec[i] = vv; n += vv * vv; }
+          n = Math.sqrt(n) || 1;
+          for (let i = 0; i < DIM; i++) fVec[i] /= n;
+          unified = bestUnifiedMatch(fVec, wVec, uVec, analysis?.geo || null, {
+            mouthActive,
+            lowerOccluded,
+            squinting,
+          });
+        }
+      }
+
+      if (unified.s && (lowerOccluded || mouthActive || isPhoto || unified.z >= best.z - 0.15 || forceInstant)) {
+        best = unified;
+        query = fVec;
+      }
     }
   }
 
@@ -2744,16 +2799,13 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
   const minZ = Math.max(3.1, (isUnified ? 3.65 : isUpper ? 3.70 : 3.75) - ease * 3.0 - ((forceInstant || isPhoto) ? 0.15 : 0));
   const minMargin = Math.max(0.58, (isUnified ? 0.80 : isUpper ? 0.82 : 0.85) - ease * 1.5);
 
-  const veryStrong = best.s && best.cos >= 0.52 && best.z >= 4.6 && best.margin >= 1.25;
+  const veryStrong = best.s && best.cos >= 0.46 && best.z >= 4.25 && best.margin >= 1.10;
   const verified = best.s && best.cos >= minCos && best.z >= minZ && best.margin >= minMargin;
   const ambiguous = best.s && best.cos >= 0.33 && best.z >= 3.0 && !verified;
 
   if (veryStrong || verified) {
     const conf = Math.round(Math.max(66, Math.min(99, 55 + best.cos * 45)));
     const modeNote = isUpper ? ' (106 จุด · ช่วงตา/คิ้ว)' : isUnified ? ' (106 จุด · ทั้งหน้า+หู)' : ' (106 จุด · ArcFace)';
-    if (!isPhoto) {
-      drawFaceOverlay(fullBox, overlayLm, overlayScale, `${best.s._short} · ${conf}%`, 'hsl(150 62% 32%)', isUpper || lowerOccluded);
-    }
     $('#camHint').textContent = `ยืนยันตัวตนตรงกับ ${best.s.name}${modeNote}`;
 
     if (candidate.code === best.s.code) candidate.n++;
@@ -2771,28 +2823,32 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
       if (isPhoto) {
         selectStudent(matchedStudent, { method: methodLabel, confidence: conf, liveDesc: matchedLive });
       } else {
-        // Hold glowing emerald lock-on wireframe briefly (380ms) as a crisp flourish before the sheet opens
+        // Trigger the match-only emerald wireframe flourish (sweeps on -> holds -> fades out & vanishes at 480ms)
+        drawFaceOverlay(fullBox, overlayLm, overlayScale, `${matchedStudent._short} · ${conf}%`, 'hsl(150 62% 32%)', isUpper || lowerOccluded);
         matchLockPending = true;
         setTimeout(() => {
           matchLockPending = false;
           if (!locked) selectStudent(matchedStudent, { method: methodLabel, confidence: conf, liveDesc: matchedLive });
-        }, 380);
+        }, 340);
       }
       return 'matched';
+    }
+    if (!isPhoto && !matchLockPending && !locked) {
+      drawFaceOverlay(fullBox, null, overlayScale, 'กำลังยืนยัน…', 'hsl(182 88% 36%)', false);
     }
     return 'confirming';
   }
 
   candidate = { code: null, n: 0 };
   if (ambiguous) {
-    if (!isPhoto) drawFaceOverlay(fullBox, overlayLm, overlayScale, 'กำลังแยกจุดเด่น 106 จุด…', 'hsl(182 88% 36%)', isUpper || lowerOccluded);
+    if (!isPhoto && !matchLockPending) drawFaceOverlay(fullBox, null, overlayScale, 'กำลังแยกจุดเด่น…', 'hsl(182 88% 36%)', false);
     if (!locked) {
       $('#camHint').textContent = 'ขยับเข้าใกล้และมองตรงอีกนิดเพื่อยืนยันตัวตน';
     }
     return 'ambiguous';
   }
 
-  if (!isPhoto) drawFaceOverlay(fullBox, overlayLm, overlayScale, 'ไม่พบในฐานข้อมูล', 'hsl(0 68% 48%)', lowerOccluded);
+  if (!isPhoto && !matchLockPending) drawFaceOverlay(fullBox, null, overlayScale, 'ไม่พบในฐานข้อมูล', 'hsl(0 68% 48%)', false);
   if (!locked) {
     if (isStudentMode()) {
       $('#camHint').textContent = 'ไม่พบใบหน้าในระบบ กรุณามองตรงที่กล้องอีกครั้ง หรือแจ้งคุณครูห้องพยาบาล';
@@ -2808,8 +2864,8 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
 async function analyzeCurrentFrame(forceInstant = false) {
   const v = $('#video');
   if (v.readyState < 2 || !v.videoWidth || !v.videoHeight || !detectorReady) return 'not_ready';
-  // Scale by max dimension so portrait phones (720x1280) stay ultra-fast
-  const maxDim = forceInstant ? 440 : ((cfg.lite || runtimeLiteDetector) ? 240 : 340);
+  // 224px on mobile matches TinyFaceDetector inputSize 1:1 (zero extra TF.js resize overhead!)
+  const maxDim = forceInstant ? 420 : ((cfg.lite || runtimeLiteDetector) ? 224 : 320);
   const longest = Math.max(v.videoWidth, v.videoHeight);
   const downScale = Math.min(1, maxDim / longest);
   const targetW = Math.max(120, Math.round(v.videoWidth * downScale));
@@ -2825,18 +2881,18 @@ async function analyzeCurrentFrame(forceInstant = false) {
 
 async function runScanStep() {
   if (shouldPauseInference()) {
-    scheduleScan(240);
+    scheduleScan(200);
     return;
   }
-  let nextDelay = (cfg.lite || runtimeLiteDetector) ? 115 : 95;
+  let nextDelay = (cfg.lite || runtimeLiteDetector) ? 55 : 50;
   try {
     const res = await analyzeCurrentFrame(false);
-    if (res === 'no_face') nextDelay = emptyFrames > 10 ? 220 : 130;
-    else if (res === 'confirming' || res === 'warming') nextDelay = 65;
-    else if (res === 'matched') nextDelay = 300;
+    if (res === 'no_face') nextDelay = emptyFrames > 10 ? 160 : 85;
+    else if (res === 'confirming' || res === 'warming') nextDelay = 35;
+    else if (res === 'matched') nextDelay = 520;
   } catch (e) {
     console.warn(e);
-    nextDelay = 250;
+    nextDelay = 200;
   }
   scheduleScan(nextDelay);
 }
