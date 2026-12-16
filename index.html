@@ -120,9 +120,20 @@
     <!-- มุมมอง 1: สแกนใบหน้า -->
     <section class="view view-scan active" data-view="scan" aria-label="สแกนใบหน้า">
       <div class="cam" id="cam">
-        <video id="video" autoplay muted playsinline></video>
+        <video id="video" autoplay muted playsinline webkit-playsinline></video>
         <canvas id="overlay"></canvas>
         <div class="cam-guide" aria-hidden="true"><i></i><i></i><i></i><i></i><div class="scanline"></div></div>
+        <div id="camFallback" class="cam-fallback hidden">
+          <div class="cam-fb-icon"><svg class="ic"><use href="#i-camera"/></svg></div>
+          <h3 id="camFallbackTitle">แตะเพื่อเปิดกล้องสแกน</h3>
+          <p id="camFallbackDesc">รองรับโทรศัพท์ทุกรุ่น หากเปิดกล้องสดไม่ได้สามารถถ่ายรูปสแกนจากกล้องมือถือได้ทันที</p>
+          <div class="cam-fb-actions">
+            <button class="btn primary" id="btnRetryCam" type="button"><svg class="ic"><use href="#i-camera"/></svg>เปิดกล้องสแกน</button>
+            <label class="btn" id="btnPhotoScan" for="photoScanInput"><svg class="ic"><use href="#i-scan"/></svg>ถ่ายรูปสแกนด้วยกล้องมือถือ</label>
+            <input id="photoScanInput" type="file" accept="image/*" capture="user" class="hidden">
+            <button class="btn hidden" id="btnCopyExternal" type="button"><svg class="ic"><use href="#i-copy"/></svg>คัดลอกลิงก์เปิดใน Chrome / Safari</button>
+          </div>
+        </div>
         <div class="cam-top">
           <div class="cam-status-stack">
             <div id="camStatus" class="cam-status"><span class="dot"></span><span class="txt">กำลังเตรียมระบบ…</span></div>
@@ -544,7 +555,7 @@
       <div class="enroll-cam-box">
         <div class="enroll-preview">
           <img id="enrollPhoto" alt="" class="enroll-avatar">
-          <video id="enrollVideo" class="hidden" autoplay muted playsinline></video>
+          <video id="enrollVideo" class="hidden" autoplay muted playsinline webkit-playsinline></video>
           <canvas id="enrollOverlay" class="hidden"></canvas>
         </div>
         <div class="enroll-actions">

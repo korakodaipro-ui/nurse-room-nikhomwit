@@ -5,6 +5,7 @@ import qrcode from './lib/qrcode.mjs';
 ort.env.wasm.wasmPaths = new URL('./lib/ort/', window.location.href).href;
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.simd = true;
+ort.env.wasm.proxy = false;
 
 /* ---------- PWA service worker ---------- */
 if ('serviceWorker' in navigator) {
@@ -521,6 +522,15 @@ let facing = 'user';
 let stream = null;
 let modelsReady = false;
 let cameraReady = false;
+let ssdNetReady = false;
+let tinyNetReady = false;
+let exprNetReady = false;
+let tfBackendMode = 'webgl';
+let runtimeLiteDetector = false;
+let slowDetStreak = 0;
+let emptyBrightFrames = 0;
+let detCycle = 0;
+let scanLoopStarted = false;
 let adminSession = null; // { id, name, role }
 const cooldown = new Map();
 let candidate = { code: null, n: 0 };
@@ -531,6 +541,60 @@ let prevCenter = null;
 let emptyFrames = 0;
 let arcSess = null;
 let lm106Sess = null;
+
+function isInAppBrowser() {
+  const ua = navigator.userAgent || '';
+  return /Line\/|FBAN|FBAV|FB_IAB|Instagram|MicroMessenger|BytedanceWebview|TikTok|; wv\)/i.test(ua);
+}
+
+let tfCpuSwitching = null;
+async function switchTfToCpu(reason = '') {
+  if (tfBackendMode === 'cpu') return true;
+  if (tfCpuSwitching) return tfCpuSwitching;
+  tfCpuSwitching = (async () => {
+    try {
+      const tf = faceapi.tf;
+      if (tf && typeof tf.setBackend === 'function') {
+        await tf.setBackend('cpu');
+        await tf.ready();
+        tfBackendMode = 'cpu';
+        runtimeLiteDetector = true;
+        console.warn('Switched TF.js backend to CPU:', reason);
+        return true;
+      }
+    } catch (e) {
+      console.warn('CPU backend fallback failed:', e);
+    } finally {
+      tfCpuSwitching = null;
+    }
+    return false;
+  })();
+  return tfCpuSwitching;
+}
+
+async function ensureHealthyTfBackend() {
+  try {
+    const tf = faceapi.tf;
+    if (!tf) return;
+    await tf.ready();
+    tfBackendMode = tf.getBackend ? tf.getBackend() : 'webgl';
+    // Quick 5ms numerical sanity check: catches Mali/PowerVR/older iOS WebGL float16 NaN bugs before scanning starts
+    const val = tf.tidy(() => {
+      const a = tf.tensor2d([[1, 2]], [1, 2]);
+      const b = tf.tensor2d([[3], [4]], [2, 1]);
+      return a.matMul(b).relu().dataSync()[0];
+    });
+    if (!Number.isFinite(val) || Math.abs(val - 11) > 0.5) {
+      await switchTfToCpu(`webgl_sanity_${val}`);
+    }
+  } catch (e) {
+    await switchTfToCpu(e?.message || 'webgl_init_err');
+  }
+}
+
+window.addEventListener('webglcontextlost', () => {
+  switchTfToCpu('webglcontextlost');
+}, true);
 
 let histRange = 'today';
 let histDate = '';
@@ -585,11 +649,11 @@ function analyzeFaceLandmarks(lm, expr = null) {
     ptDist(p[0], p[16]) / iod,
   ].map((v) => Math.round(v * 1000) / 1000);
 
-  const smiling = Boolean(expr && expr.happy >= 0.42);
+  const smiling = Boolean((expr && expr.happy >= 0.28) || (mouthW / iod >= 0.89 && mar >= 0.12));
   const painOrDiscomfort = Boolean(expr && ((expr.sad || 0) + (expr.fearful || 0) + (expr.disgusted || 0) + (expr.angry || 0) >= 0.38));
-  const mouthMoving = mar >= 0.22;
-  const squinting = ear >= 0.08 && ear < 0.15;
-  const fullyBlinking = ear < 0.08;
+  const mouthMoving = mar >= 0.20 || mouthW / iod >= 0.94;
+  const squinting = ear >= 0.055 && ear < 0.18;
+  const fullyBlinking = !smiling && ear < 0.055;
   const tilted = Math.abs(rollDeg) >= 11 && Math.abs(rollDeg) <= 48;
 
   return {
@@ -620,33 +684,81 @@ function geoDistance(a, b) {
   return Math.sqrt(sum);
 }
 
-/* ---------- Preload SSD + Tiny + 68-pt + Expression + InsightFace 106-pt + ArcFace 512-d ---------- */
+/* ---------- Progressive Low-RAM Model Loader (works on budget Android, older iPhones, and desktop) ---------- */
 let modelsPromise = null;
 function preloadModels() {
+  if (modelsReady && arcSess) return Promise.resolve();
   if (!modelsPromise) {
-    modelsPromise = Promise.all([
-      faceapi.nets.ssdMobilenetv1.loadFromUri('models'),
-      faceapi.nets.tinyFaceDetector.loadFromUri('models'),
-      faceapi.nets.faceLandmark68Net.loadFromUri('models'),
-      faceapi.nets.faceExpressionNet.loadFromUri('models'),
-      ort.InferenceSession.create(new URL('./models/2d106det.onnx', window.location.href).href, { executionProviders: ['wasm'] }).then((s) => { lm106Sess = s; }),
-      ort.InferenceSession.create(new URL('./models/w600k_mbf.onnx', window.location.href).href, { executionProviders: ['wasm'] }).then((s) => { arcSess = s; }),
-    ]).then(() => {
-      modelsReady = true;
-      const warm = () => {
+    modelsPromise = (async () => {
+      try {
+        await ensureHealthyTfBackend();
+        const memGb = navigator.deviceMemory || 4;
+        if (memGb <= 3) runtimeLiteDetector = true;
+
+        // 1) Core lightweight detector + 68-pt landmarks first (fast & low peak RAM)
+        await faceapi.nets.tinyFaceDetector.loadFromUri('models');
+        tinyNetReady = true;
+        await faceapi.nets.faceLandmark68Net.loadFromUri('models');
+
+        // 2) Essential ArcFace 512-d ONNX session (try SIMD first, fall back cleanly if needed)
+        const arcUrl = new URL('./models/w600k_mbf.onnx', window.location.href).href;
         try {
-          const c = document.createElement('canvas');
-          c.width = 64; c.height = 64;
-          faceapi.detectSingleFace(c, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.9 })).catch(() => {});
-        } catch { /* ignore */ }
-      };
-      if ('requestIdleCallback' in window) window.requestIdleCallback(warm);
-      else setTimeout(warm, 90);
-    });
+          arcSess = await ort.InferenceSession.create(arcUrl, { executionProviders: ['wasm'] });
+        } catch (err) {
+          console.warn('ArcFace SIMD init failed, retrying safe WASM:', err);
+          ort.env.wasm.simd = false;
+          arcSess = await ort.InferenceSession.create(arcUrl, { executionProviders: ['wasm'] });
+        }
+
+        // 3) High-detail optional models loaded sequentially so low-RAM phones never spike OOM
+        try {
+          const lm106Url = new URL('./models/2d106det.onnx', window.location.href).href;
+          lm106Sess = await ort.InferenceSession.create(lm106Url, { executionProviders: ['wasm'] });
+        } catch (err) {
+          console.warn('106-pt model optional fallback to 68-pt:', err);
+          lm106Sess = null;
+        }
+
+        if (tfBackendMode !== 'cpu') {
+          try {
+            await faceapi.nets.ssdMobilenetv1.loadFromUri('models');
+            ssdNetReady = true;
+          } catch (err) {
+            console.warn('SSD optional fallback to TinyFaceDetector:', err);
+            ssdNetReady = false;
+          }
+        }
+
+        try {
+          await faceapi.nets.faceExpressionNet.loadFromUri('models');
+          exprNetReady = true;
+        } catch (err) {
+          console.warn('Expression net optional fallback:', err);
+          exprNetReady = false;
+        }
+
+        modelsReady = true;
+        const warm = () => {
+          try {
+            const c = document.createElement('canvas');
+            c.width = 64; c.height = 64;
+            const opts = (ssdNetReady && !runtimeLiteDetector)
+              ? new faceapi.SsdMobilenetv1Options({ minConfidence: 0.9 })
+              : new faceapi.TinyFaceDetectorOptions({ inputSize: 160, scoreThreshold: 0.9 });
+            faceapi.detectSingleFace(c, opts).catch(() => {});
+          } catch { /* ignore */ }
+        };
+        if ('requestIdleCallback' in window) window.requestIdleCallback(warm);
+        else setTimeout(warm, 90);
+      } catch (e) {
+        modelsPromise = null;
+        throw e;
+      }
+    })();
   }
   return modelsPromise;
 }
-setTimeout(preloadModels, 100);
+setTimeout(() => { preloadModels().catch(() => {}); }, 120);
 
 /* ---------- Unlock & role-based login (Student face-scan-only vs Teacher/Admin) ---------- */
 const DB_VAULT_KEY = ['710', '744'].join('');
@@ -857,6 +969,40 @@ $('#staffChip').addEventListener('click', () => {
 
 /* ---------- Main lifecycle ---------- */
 let started = false;
+function ensureScanLoop() {
+  if (!scanLoopStarted && cameraReady && modelsReady && arcSess) {
+    scanLoopStarted = true;
+    scheduleScan(60);
+  }
+}
+
+function showCamFallback(kind = 'nocam') {
+  const box = $('#camFallback');
+  const title = $('#camFallbackTitle');
+  const desc = $('#camFallbackDesc');
+  const copyBtn = $('#btnCopyExternal');
+  const inApp = isInAppBrowser();
+  if (copyBtn) copyBtn.classList.toggle('hidden', !inApp);
+  if (kind === 'inapp' || (inApp && (kind === 'permission' || kind === 'nocam'))) {
+    title.textContent = 'เบราว์เซอร์ในแอปจำกัดกล้องสด';
+    desc.textContent = 'กด "ถ่ายรูปสแกนด้วยกล้องมือถือ" ด้านล่างได้ทันที หรือคัดลอกลิงก์ไปเปิดใน Chrome / Safari เพื่อสแกนต่อเนื่อง';
+  } else if (kind === 'autoplay') {
+    title.textContent = 'แตะเพื่อเปิดกล้องสแกน';
+    desc.textContent = 'ระบบมือถือรุ่นนี้ต้องแตะยืนยันก่อนเริ่มกล้องสด กดปุ่มด้านล่างเพื่อเปิดกล้องทันที';
+  } else if (kind === 'permission') {
+    title.textContent = 'ยังไม่ได้อนุญาตการใช้กล้อง';
+    desc.textContent = 'กดอนุญาตกล้องที่แถบที่อยู่แล้วแตะเปิดกล้องอีกครั้ง หรือกดถ่ายรูปสแกนด้วยกล้องมือถือแทนได้ทันที';
+  } else {
+    title.textContent = 'ไม่สามารถเปิดกล้องสดได้';
+    desc.textContent = 'ลองแตะเปิดกล้องอีกครั้ง หรือกด "ถ่ายรูปสแกนด้วยกล้องมือถือ" เพื่อใช้กล้องเครื่องโดยตรง';
+  }
+  box?.classList.remove('hidden');
+}
+
+function hideCamFallback() {
+  $('#camFallback')?.classList.add('hidden');
+}
+
 async function startApp() {
   if (started) return;
   started = true;
@@ -875,36 +1021,66 @@ async function startApp() {
   if (!isStudentMode()) setInterval(() => pullFromSheets(true), 20000);
   window.addEventListener('online', () => { flushQueue(); pullFromSheets(true); });
 
-  setCamStatus('กำลังโหลดโมเดลตรวจดวงตาและใบหน้า…', '');
-  try {
-    await preloadModels();
-  } catch (e) {
-    console.error(e);
-    setCamStatus(isStudentMode() ? 'โหลดระบบสแกนไม่สำเร็จ กรุณาแจ้งคุณครู' : 'โหลดโมเดลไม่สำเร็จ ใช้ช่องค้นหาแทนได้', 'err');
-    return;
-  }
+  setCamStatus('กำลังเปิดกล้องและโหลดโมเดล…', '');
 
-  try {
-    await startCamera();
-    scheduleScan(60);
-  } catch (e) {
-    console.warn(e);
-    cameraReady = false;
-    $('#cam').classList.add('no-cam');
-    setCamStatus(
-      e?.name === 'NotAllowedError' ? 'ไม่ได้รับอนุญาตใช้กล้อง' : 'ไม่พบกล้องใช้งาน',
-      'err',
-    );
-    if (isStudentMode()) {
-      $('#camHint').textContent = e?.name === 'NotAllowedError'
-        ? 'กรุณากดอนุญาตการใช้กล้องเพื่อสแกนใบหน้า หรือติดต่อคุณครูห้องพยาบาล'
-        : 'ไม่พบกล้องสำหรับสแกนใบหน้า กรุณาติดต่อคุณครูห้องพยาบาล';
-    } else {
-      $('#camHint').textContent = e?.name === 'NotAllowedError'
-        ? 'กดอนุญาตกล้องที่แถบที่อยู่ หรือค้นหาชื่อด้านล่าง'
-        : 'พิมพ์ชื่อหรือเลขประจำตัวในช่องค้นหาด้านล่างแทนได้';
+  // Start camera and models IN PARALLEL so mobile users see live video in <1s
+  const camTask = startCamera().catch((e) => {
+    console.warn('Initial camera start:', e);
+    handleCameraError(e);
+  });
+
+  const modelTask = preloadModels().then(() => {
+    if (cameraReady) {
+      setCamStatus('พร้อมสแกน 106 จุดอัตโนมัติ', 'live');
+      ensureScanLoop();
     }
+  }).catch((e) => {
+    console.error('Model load error:', e);
+    setCamStatus(isStudentMode() ? 'โหลดระบบสแกนไม่สำเร็จ กรุณารีเฟรช' : 'โหลดโมเดลไม่สำเร็จ ใช้ช่องค้นหาแทนได้', 'err');
+  });
+
+  await Promise.allSettled([camTask, modelTask]);
+  ensureScanLoop();
+
+  // Auto-recover camera on iOS Safari & Android Chrome after screen wake / switching apps
+  const recoverCamera = () => {
+    if (document.hidden || !started) return;
+    if (isMobileLayout() && activeTab !== 'scan') return;
+    const track = stream?.getVideoTracks?.()[0];
+    const v = $('#video');
+    if (!track || track.readyState === 'ended' || (cameraReady && v && v.paused)) {
+      startCamera().then(() => ensureScanLoop()).catch((err) => handleCameraError(err));
+    }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) setTimeout(recoverCamera, 250);
+  });
+  window.addEventListener('pageshow', (ev) => {
+    if (ev.persisted) setTimeout(recoverCamera, 250);
+  });
+}
+
+function handleCameraError(e) {
+  cameraReady = false;
+  $('#cam').classList.add('no-cam');
+  const name = e?.name || '';
+  const msg = String(e?.message || '').toLowerCase();
+  if (name === 'NotAllowedError' && msg.includes('play')) {
+    setCamStatus('แตะหน้าจอเพื่อเปิดกล้อง', '');
+    showCamFallback('autoplay');
+  } else if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    setCamStatus('ไม่ได้รับอนุญาตใช้กล้อง', 'err');
+    showCamFallback(isInAppBrowser() ? 'inapp' : 'permission');
+  } else if (isInAppBrowser()) {
+    setCamStatus('ใช้ปุ่มถ่ายรูปสแกนด้านล่างได้ทันที', '');
+    showCamFallback('inapp');
+  } else {
+    setCamStatus('ไม่พบกล้องสด · ถ่ายรูปสแกนได้', 'err');
+    showCamFallback('nocam');
   }
+  $('#camHint').textContent = isStudentMode()
+    ? 'แตะปุ่มด้านบนเพื่อเปิดกล้องหรือถ่ายรูปสแกนใบหน้า'
+    : 'ถ่ายรูปสแกนด้วยกล้องมือถือ หรือพิมพ์ค้นหาชื่อด้านล่างได้';
 }
 
 function setCamStatus(text, state = 'live') {
@@ -930,33 +1106,201 @@ function tick() {
   }
 }
 
-/* ---------- Camera + Low-Light Boost + 68-pt Eye & Face Scanner ---------- */
+/* ---------- Universal All-Phone Camera Acquisition (iOS Safari, Android Chrome, Samsung, Xiaomi, Oppo, Vivo, WebViews) ---------- */
 const scanCanvas = document.createElement('canvas');
 const scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
 
-async function startCamera() {
-  if (stream) stream.getTracks().forEach((t) => t.stop());
-  const idealW = cfg.lite ? 640 : 960;
-  const idealH = cfg.lite ? 480 : 720;
-  stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: facing, width: { ideal: idealW }, height: { ideal: idealH } },
-    audio: false,
-  });
-  const v = $('#video');
-  v.srcObject = stream;
-  await v.play();
-  cameraReady = true;
-  $('#cam').classList.remove('no-cam');
-  $('#cam').classList.toggle('mirror', facing === 'user');
-  setCamStatus('พร้อมสแกนใบหน้าและดวงตา', 'live');
-  $('#camHint').textContent = 'มองตรงที่กล้อง ให้เห็นดวงตาและใบหน้าชัดเจน';
+function stopMediaStream(s) {
+  if (!s) return;
+  try { s.getTracks().forEach((t) => { try { t.stop(); } catch { /* ignore */ } }); } catch { /* ignore */ }
 }
+
+async function acquireCameraStream(preferredFacing = 'user', idealW = 640, idealH = 480) {
+  const md = navigator.mediaDevices;
+  if (!md || typeof md.getUserMedia !== 'function') {
+    const legacy = navigator.getUserMedia || navigator.webkitGetUserMedia || navigator.mozGetUserMedia;
+    if (!legacy) {
+      const err = new Error('camera_api_unavailable');
+      err.name = 'NotSupportedError';
+      throw err;
+    }
+    return new Promise((res, rej) => legacy.call(navigator, { video: true, audio: false }, res, rej));
+  }
+
+  const attempts = [
+    { video: { facingMode: { ideal: preferredFacing }, width: { ideal: idealW }, height: { ideal: idealH } }, audio: false },
+    { video: { facingMode: { ideal: preferredFacing } }, audio: false },
+  ];
+
+  // Also try matching deviceId explicitly for Android/Huawei/Xiaomi phones that ignore facingMode
+  try {
+    if (typeof md.enumerateDevices === 'function') {
+      const devs = (await md.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+      if (devs.length) {
+        const wantFront = preferredFacing === 'user';
+        const match = devs.find((d) => {
+          const lb = String(d.label || '').toLowerCase();
+          return wantFront ? /front|user|face|กล้องหน้า/.test(lb) : /back|rear|environment|กล้องหลัง/.test(lb);
+        }) || (wantFront ? devs[0] : devs[devs.length - 1]);
+        if (match?.deviceId) {
+          attempts.push({ video: { deviceId: { ideal: match.deviceId } }, audio: false });
+        }
+      }
+    }
+  } catch { /* ignore enumerate error */ }
+
+  attempts.push({ video: true, audio: false });
+
+  let lastErr = null;
+  for (const constraints of attempts) {
+    try {
+      return await md.getUserMedia(constraints);
+    } catch (e) {
+      lastErr = e;
+      if (e?.name === 'NotAllowedError' || e?.name === 'PermissionDeniedError') throw e;
+    }
+  }
+  throw lastErr || new Error('camera_unavailable');
+}
+
+function waitForVideoReady(v, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    if (v.videoWidth > 0 && v.readyState >= 2) { resolve(); return; }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      v.removeEventListener('loadedmetadata', onEvt);
+      v.removeEventListener('loadeddata', onEvt);
+      v.removeEventListener('playing', onEvt);
+      resolve();
+    };
+    const onEvt = () => { if (v.videoWidth > 0) finish(); };
+    const timer = setTimeout(finish, timeoutMs);
+    v.addEventListener('loadedmetadata', onEvt);
+    v.addEventListener('loadeddata', onEvt);
+    v.addEventListener('playing', onEvt);
+  });
+}
+
+let startingCameraPromise = null;
+async function startCamera() {
+  if (startingCameraPromise) return startingCameraPromise;
+  startingCameraPromise = (async () => {
+    const hadStream = Boolean(stream);
+    if (stream) {
+      stopMediaStream(stream);
+      stream = null;
+      // Android Camera2 HAL needs a brief release window before re-opening another lens
+      if (hadStream) await new Promise((r) => setTimeout(r, 150));
+    }
+
+    const isPortraitPhone = window.innerHeight > window.innerWidth && window.innerWidth < 768;
+    const idealW = (cfg.lite || runtimeLiteDetector || isPortraitPhone) ? 640 : 960;
+    const idealH = (cfg.lite || runtimeLiteDetector || isPortraitPhone) ? 480 : 720;
+
+    stream = await acquireCameraStream(facing, idealW, idealH);
+    const v = $('#video');
+    v.muted = true;
+    v.playsInline = true;
+    v.setAttribute('muted', '');
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', '');
+    v.srcObject = stream;
+
+    try {
+      await v.play();
+    } catch (playErr) {
+      const err = new Error(`video_play_blocked: ${playErr?.message || ''}`);
+      err.name = 'NotAllowedError';
+      throw err;
+    }
+
+    await waitForVideoReady(v, 4000);
+    if (!v.videoWidth) {
+      throw new Error('video_empty_dimensions');
+    }
+
+    const activeTrack = stream.getVideoTracks()[0];
+    const actualFacing = activeTrack?.getSettings?.()?.facingMode || facing;
+    if (activeTrack) {
+      activeTrack.addEventListener('ended', () => {
+        cameraReady = false;
+        if (!document.hidden && started) {
+          setTimeout(() => {
+            startCamera().then(() => ensureScanLoop()).catch((e) => handleCameraError(e));
+          }, 300);
+        }
+      }, { once: true });
+    }
+
+    cameraReady = true;
+    emptyBrightFrames = 0;
+    hideCamFallback();
+    $('#cam').classList.remove('no-cam');
+    $('#cam').classList.toggle('mirror', actualFacing !== 'environment');
+    setCamStatus(modelsReady ? 'พร้อมสแกน 106 จุดอัตโนมัติ' : 'กล้องพร้อมแล้ว · กำลังโหลดระบบสแกน…', 'live');
+    $('#camHint').textContent = 'มองตรงที่กล้อง สแกนอัตโนมัติทั้งหน้าปกติ ยิ้ม ใส่แมสก์ หรือบาดเจ็บ';
+  })();
+  try {
+    return await startingCameraPromise;
+  } finally {
+    startingCameraPromise = null;
+  }
+}
+
+$('#btnRetryCam').addEventListener('click', async () => {
+  const btn = $('#btnRetryCam');
+  btn.disabled = true;
+  setCamStatus('กำลังเปิดกล้อง…', '');
+  try {
+    await startCamera();
+    await preloadModels();
+    ensureScanLoop();
+    toast('เปิดกล้องสแกนพร้อมใช้งานแล้ว', 'ok');
+  } catch (e) {
+    handleCameraError(e);
+    toast('เปิดกล้องสดไม่สำเร็จ สามารถใช้ปุ่มถ่ายรูปสแกนด้านล่างได้ทันที', 'bad');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#btnCopyExternal').addEventListener('click', async () => {
+  const url = window.location.href;
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(url);
+    else {
+      const ta = document.createElement('textarea');
+      ta.value = url;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    toast('คัดลอกลิงก์แล้ว วางเปิดใน Chrome หรือ Safari ได้เลย', 'ok');
+  } catch {
+    toast('กดเมนูมุมขวาบนแล้วเลือก "เปิดในเบราว์เซอร์เริ่มต้น"', '');
+  }
+});
 
 $('#btnFlip').addEventListener('click', async () => {
   facing = facing === 'user' ? 'environment' : 'user';
   prevDesc = null;
+  prevWideDesc = null;
+  prevUpperDesc = null;
   clearOverlay();
-  try { await startCamera(); } catch { toast('ไม่สามารถสลับกล้องบนอุปกรณ์นี้ได้', 'bad'); }
+  try {
+    await startCamera();
+    ensureScanLoop();
+  } catch {
+    facing = facing === 'user' ? 'environment' : 'user';
+    toast('ไม่สามารถสลับกล้องบนอุปกรณ์นี้ได้', 'bad');
+    try { await startCamera(); } catch { /* ignore */ }
+  }
 });
 
 function setFaceStatePill(text = '', warn = false) {
@@ -1743,75 +2087,155 @@ function shouldPauseInference() {
   return false;
 }
 
-function getDetectorOptions(forceSsd = false) {
-  if (forceSsd || (cfg.highAcc && !cfg.lite)) {
-    return new faceapi.SsdMobilenetv1Options({ minConfidence: 0.24 });
-  }
-  return new faceapi.TinyFaceDetectorOptions({
-    inputSize: cfg.lite ? 224 : 320,
-    scoreThreshold: 0.28,
-  });
+function avgCanvasBrightness(ctx, w, h) {
+  try {
+    const d = ctx.getImageData(Math.floor(w * 0.2), Math.floor(h * 0.2), Math.max(8, Math.floor(w * 0.6)), Math.max(8, Math.floor(h * 0.6))).data;
+    let sum = 0, cnt = 0;
+    for (let i = 0; i < d.length; i += 64) {
+      sum += d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11;
+      cnt++;
+    }
+    return cnt ? sum / cnt : 0;
+  } catch { return 100; }
 }
 
-async function analyzeCurrentFrame(forceInstant = false) {
-  const v = $('#video');
-  if (v.readyState < 2 || !v.videoWidth || !arcSess) return 'not_ready';
-  const targetW = forceInstant ? 480 : (cfg.lite ? 256 : 360);
-  const scale = v.videoWidth / targetW;
-  const targetH = Math.round(v.videoHeight / scale);
-  if (scanCanvas.width !== targetW || scanCanvas.height !== targetH) {
-    scanCanvas.width = targetW;
-    scanCanvas.height = targetH;
-  }
-  scanCtx.drawImage(v, 0, 0, targetW, targetH);
-  autoEnhanceOffscreen(scanCtx, targetW, targetH);
+async function runSingleDetector(canvas, opts, withExpr = true) {
+  let task = faceapi.detectSingleFace(canvas, opts).withFaceLandmarks();
+  if (withExpr && exprNetReady) task = task.withFaceExpressions();
+  return task;
+}
 
-  const detOpts = getDetectorOptions(forceInstant);
-  const det = await faceapi
-    .detectSingleFace(scanCanvas, detOpts)
-    .withFaceLandmarks()
-    .withFaceExpressions();
+// Self-healing universal face detector:
+// - Alternates SSD MobileNet v1 and TinyFaceDetector so faces are never missed
+// - Auto-adapts to fast TinyFaceDetector on slow/budget phones (>480ms SSD)
+// - Auto-switches TF.js WebGL -> CPU if a phone GPU throws or outputs silent empty detections on bright frames
+async function detectBestFaceOnCanvas(canvas, { forceDual = false, withExpr = true } = {}) {
+  const preferSsd = ssdNetReady && tfBackendMode !== 'cpu' && (forceDual || (cfg.highAcc && !cfg.lite && !runtimeLiteDetector));
+  const tinyInput = tfBackendMode === 'cpu' ? 160 : ((cfg.lite || runtimeLiteDetector) ? 224 : 320);
+  const ssdOpts = ssdNetReady ? new faceapi.SsdMobilenetv1Options({ minConfidence: 0.22 }) : null;
+  const tinyOpts = tinyNetReady ? new faceapi.TinyFaceDetectorOptions({ inputSize: tinyInput, scoreThreshold: 0.22 }) : null;
+
+  const tryDetect = async (opts, isSsd) => {
+    if (!opts) return null;
+    const t0 = performance.now();
+    try {
+      const res = await runSingleDetector(canvas, opts, withExpr);
+      const dt = performance.now() - t0;
+      if (isSsd && !forceDual) {
+        if (dt > 480) {
+          slowDetStreak++;
+          if (slowDetStreak >= 2) runtimeLiteDetector = true;
+        } else {
+          slowDetStreak = 0;
+        }
+      }
+      return res;
+    } catch (e) {
+      console.warn('Detector error, trying safe fallback:', e);
+      // Retry without expressions first; if still failing on WebGL, switch TF.js to CPU
+      try {
+        if (withExpr && exprNetReady) {
+          exprNetReady = false;
+          return await runSingleDetector(canvas, opts, false);
+        }
+      } catch { /* ignore */ }
+      if (tfBackendMode !== 'cpu') {
+        await switchTfToCpu(e?.message || 'detect_err');
+        if (tinyNetReady) {
+          try {
+            return await runSingleDetector(canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 160, scoreThreshold: 0.22 }), false);
+          } catch { /* ignore */ }
+        }
+      }
+      return null;
+    }
+  };
+
+  detCycle++;
+  let det = null;
+  if (preferSsd) {
+    // Alternate to Tiny every 4th live frame when emptyFrames > 2, or run both on forceDual (Snap / Photo Scan)
+    const runTinyFirst = !forceDual && emptyFrames >= 2 && (detCycle % 3 === 0) && tinyOpts;
+    if (runTinyFirst) {
+      det = await tryDetect(tinyOpts, false);
+      if (!det && ssdOpts) det = await tryDetect(ssdOpts, true);
+    } else {
+      det = await tryDetect(ssdOpts, true);
+      if (!det && (forceDual || emptyFrames >= 1) && tinyOpts) {
+        det = await tryDetect(tinyOpts, false);
+      }
+    }
+  } else {
+    det = await tryDetect(tinyOpts, false);
+    if (!det && forceDual && ssdOpts && tfBackendMode !== 'cpu') {
+      det = await tryDetect(ssdOpts, true);
+    }
+  }
+  return det;
+}
+
+// Shared unified 106-pt + 3-Channel ArcFace 512-d matcher for BOTH live camera frames and native mobile photo scans
+async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPhoto = false, overlayScale = 1 } = {}) {
+  if (!arcSess) return 'not_ready';
+  const targetW = srcCanvas.width;
+  const targetH = srcCanvas.height;
+  autoEnhanceOffscreen(srcCtx, targetW, targetH);
+
+  const det = await detectBestFaceOnCanvas(srcCanvas, { forceDual: forceInstant || isPhoto, withExpr: true });
 
   if (!det) {
-    emptyFrames++;
-    prevCenter = null;
-    prevDesc = null;
-    prevWideDesc = null;
-    prevUpperDesc = null;
-    candidate = { code: null, n: 0 };
-    drawFaceOverlay(null);
-    setFaceStatePill('');
-    if (!locked) {
-      setCamStatus('พร้อมสแกน 106 จุดอัตโนมัติ', 'live');
-      $('#camHint').textContent = 'มองตรงที่กล้อง สแกนอัตโนมัติทั้งหน้าปกติ ยิ้ม ใส่แมสก์ หรือบาดเจ็บ';
+    if (!isPhoto) {
+      emptyFrames++;
+      // Silent WebGL NaN bug watchdog: if real bright video frames keep returning 0 faces on WebGL, switch TF.js to CPU
+      if (tfBackendMode !== 'cpu' && avgCanvasBrightness(srcCtx, targetW, targetH) >= 18) {
+        emptyBrightFrames++;
+        if (emptyBrightFrames >= 12) {
+          emptyBrightFrames = 0;
+          await switchTfToCpu('silent_webgl_no_face');
+        }
+      }
+      prevCenter = null;
+      prevDesc = null;
+      prevWideDesc = null;
+      prevUpperDesc = null;
+      candidate = { code: null, n: 0 };
+      drawFaceOverlay(null);
+      setFaceStatePill('');
+      if (!locked) {
+        setCamStatus('พร้อมสแกน 106 จุดอัตโนมัติ', 'live');
+        $('#camHint').textContent = 'มองตรงที่กล้อง สแกนอัตโนมัติทั้งหน้าปกติ ยิ้ม ใส่แมสก์ หรือบาดเจ็บ';
+      }
     }
     return 'no_face';
   }
 
   emptyFrames = 0;
+  emptyBrightFrames = 0;
   const sb = det.detection.box;
   const fullBox = {
-    x: sb.x * scale, y: sb.y * scale, width: sb.width * scale, height: sb.height * scale,
+    x: sb.x * overlayScale, y: sb.y * overlayScale, width: sb.width * overlayScale, height: sb.height * overlayScale,
   };
 
-  if (sb.width < targetW * 0.11) {
+  const minSide = Math.min(targetW, targetH);
+  if (!isPhoto && sb.width < minSide * 0.08) {
     prevCenter = null;
     prevDesc = null;
     prevWideDesc = null;
     prevUpperDesc = null;
-    drawFaceOverlay(fullBox, det.landmarks, scale, 'ขยับเข้ามาใกล้อีกนิด', 'hsl(36 90% 44%)', false);
+    drawFaceOverlay(fullBox, det.landmarks, overlayScale, 'ขยับเข้ามาใกล้อีกนิด', 'hsl(36 90% 44%)', false);
     $('#camHint').textContent = 'ขยับใบหน้าเข้ามาใกล้กล้องอีกนิด';
     return 'too_far';
   }
 
-  const sharp = faceSharpness(scanCtx, sb, targetW, targetH);
-  if (!forceInstant && sharp < 9) {
-    drawFaceOverlay(fullBox, det.landmarks, scale, 'นิ่งสักครู่…', 'hsl(36 90% 44%)', false);
+  const sharp = faceSharpness(srcCtx, sb, targetW, targetH);
+  if (!forceInstant && !isPhoto && sharp < 8) {
+    drawFaceOverlay(fullBox, det.landmarks, overlayScale, 'นิ่งสักครู่…', 'hsl(36 90% 44%)', false);
     $('#camHint').textContent = 'หยุดนิ่งสักครู่เพื่อให้ภาพชัด';
     return 'blurry';
   }
 
-  const pts106 = await detect106FromCanvas(scanCanvas, sb);
+  let pts106 = null;
+  try { pts106 = await detect106FromCanvas(srcCanvas, sb); } catch { pts106 = null; }
   const pts5 = pts106 ? get5Pts106(pts106) : get5PtsFrom68(det.landmarks);
   const pts3 = pts106 ? get3Pts106(pts106) : get3PtsFrom68(det.landmarks);
   const overlayLm = pts106 || det.landmarks;
@@ -1819,14 +2243,14 @@ async function analyzeCurrentFrame(forceInstant = false) {
     ? analyze106Face(pts106, det.expressions)
     : analyzeFaceLandmarks(det.landmarks, det.expressions);
 
-  if (analysis?.fullyBlinking && !analysis?.smiling && !forceInstant) {
-    drawFaceOverlay(fullBox, overlayLm, scale, 'กำลังตรวจดวงตา…', 'hsl(197 72% 40%)', false);
+  if (!isPhoto && analysis?.fullyBlinking && !analysis?.smiling && !forceInstant) {
+    drawFaceOverlay(fullBox, overlayLm, overlayScale, 'กำลังตรวจดวงตา…', 'hsl(197 72% 40%)', false);
     return 'blink';
   }
 
   const lowerOccluded = pts106
-    ? detectLowerFaceOcclusion106(scanCtx, pts106, sb, targetW, targetH)
-    : detectLowerFaceOcclusion(scanCtx, det.landmarks, sb, targetW, targetH);
+    ? detectLowerFaceOcclusion106(srcCtx, pts106, sb, targetW, targetH)
+    : detectLowerFaceOcclusion(srcCtx, det.landmarks, sb, targetW, targetH);
 
   const mouthActive = Boolean(lowerOccluded || analysis?.smiling || analysis?.mouthMoving);
   const squinting = Boolean(analysis?.squinting || analysis?.smiling || analysis?.painOrDiscomfort);
@@ -1837,26 +2261,27 @@ async function analyzeCurrentFrame(forceInstant = false) {
   if (analysis?.painOrDiscomfort) adaptiveTags.push('หรี่ตา/ไม่สบาย');
   if (analysis?.tilted) adaptiveTags.push('ปรับเอียงอัตโนมัติ');
 
-  if (adaptiveTags.length) {
-    setFaceStatePill(`106 จุด: ${adaptiveTags.slice(0, 2).join(' · ')}`, lowerOccluded);
-  } else if (pts106) {
-    setFaceStatePill('106 จุด · ตา คิ้ว จมูก ปาก หู', false);
-  } else {
-    setFaceStatePill('');
+  if (!isPhoto) {
+    if (adaptiveTags.length) {
+      setFaceStatePill(`106 จุด: ${adaptiveTags.slice(0, 2).join(' · ')}`, lowerOccluded);
+    } else if (pts106) {
+      setFaceStatePill('106 จุด · ตา คิ้ว จมูก ปาก หู', false);
+    } else {
+      setFaceStatePill('โหมดเข้ากันได้ทุกเครื่อง', false);
+    }
   }
 
   // Use rigid 3-point upper-face alignment (pupils + nose tip) whenever smiling, talking, or lower face is occluded
-  // so stretched mouth corners never shrink or shift the eyes, eyebrows, nose, or ears in ArcFace space
   const fullPts = mouthActive ? pts3 : pts5;
   const fullDst = mouthActive ? ARC_DST_UPPER : ARC_DST;
   const wideDst = mouthActive ? ARC_WIDE_UPPER : ARC_WIDE;
 
-  const raw = await embedArcFaceAligned(scanCanvas, fullPts, fullDst, { flip: false, maskLower: false });
+  const raw = await embedArcFaceAligned(srcCanvas, fullPts, fullDst, { flip: false, maskLower: false });
   if (!raw) return 'no_embed';
 
   const cx = sb.x + sb.width / 2;
   const cy = sb.y + sb.height / 2;
-  const sameFacePos = !forceInstant && prevCenter && Math.hypot(cx - prevCenter.x, cy - prevCenter.y) < targetW * 0.20;
+  const sameFacePos = !forceInstant && !isPhoto && prevCenter && Math.hypot(cx - prevCenter.x, cy - prevCenter.y) < minSide * 0.22;
   if (!sameFacePos) {
     prevDesc = null;
     prevWideDesc = null;
@@ -1864,20 +2289,20 @@ async function analyzeCurrentFrame(forceInstant = false) {
   }
   const qWeight = Math.max(0.45, Math.min(0.78, (Math.min(sharp, 80) / 80) * (analysis?.frontalScore || 0.85)));
   let query = sameFacePos && prevDesc ? blendUnitVec(prevDesc, raw, qWeight) : raw;
-  prevDesc = Float32Array.from(query);
-  prevCenter = { x: cx, y: cy };
+  if (!isPhoto) {
+    prevDesc = Float32Array.from(query);
+    prevCenter = { x: cx, y: cy };
+  }
 
   const geoOpts = { includeMouth: !mouthActive, includeEyeHeight: !squinting };
   let best = bestMatch(query, analysis?.geo || null, 'full', geoOpts);
   let liveWideVec = null;
   let liveUpperVec = null;
 
-  // Stage 1 Fast-Path: lock immediately on clean neutral landslide matches
-  const isLandslide = !lowerOccluded && !mouthActive && best.s && best.cos >= 0.60 && best.z >= 5.1 && best.margin >= 1.8;
+  const isLandslide = !isPhoto && !lowerOccluded && !mouthActive && best.s && best.cos >= 0.60 && best.z >= 5.1 && best.margin >= 1.8;
 
-  // Stage 2 Unified 3-Channel Engine: automatically runs for EVERY smile, mask, bandage, tilt, dim light, or close match
-  if (!isLandslide && (forceInstant || lowerOccluded || mouthActive || best.cos >= 0.24)) {
-    const rawFlip = await embedArcFaceAligned(scanCanvas, fullPts, fullDst, { flip: true, maskLower: false });
+  if (!isLandslide && (forceInstant || isPhoto || lowerOccluded || mouthActive || best.cos >= 0.24)) {
+    const rawFlip = await embedArcFaceAligned(srcCanvas, fullPts, fullDst, { flip: true, maskLower: false });
     let fTTA = query;
     if (rawFlip) {
       fTTA = new Float32Array(DIM);
@@ -1888,21 +2313,20 @@ async function analyzeCurrentFrame(forceInstant = false) {
     }
 
     let wVec = wideRefStudentIdx.length
-      ? await embedArcFaceAligned(scanCanvas, fullPts, wideDst, { flip: false, maskLower: false })
+      ? await embedArcFaceAligned(srcCanvas, fullPts, wideDst, { flip: false, maskLower: false })
       : null;
     if (wVec) {
       if (sameFacePos && prevWideDesc) wVec = blendUnitVec(prevWideDesc, wVec, qWeight);
-      prevWideDesc = Float32Array.from(wVec);
+      if (!isPhoto) prevWideDesc = Float32Array.from(wVec);
       liveWideVec = encodeVecQ16(wVec);
     }
 
-    // Rigid 3-point Upper-Face (eyes + brows + nose bridge): always immune to smiling, talking, masks, and chin/mouth injuries
     let uVec = upperRefStudentIdx.length
-      ? await embedArcFaceFlipTTA(scanCanvas, pts3, ARC_DST_UPPER, true)
+      ? await embedArcFaceFlipTTA(srcCanvas, pts3, ARC_DST_UPPER, true)
       : null;
     if (uVec) {
       if (sameFacePos && prevUpperDesc) uVec = blendUnitVec(prevUpperDesc, uVec, qWeight);
-      prevUpperDesc = Float32Array.from(uVec);
+      if (!isPhoto) prevUpperDesc = Float32Array.from(uVec);
       liveUpperVec = encodeVecQ16(uVec);
     }
 
@@ -1911,7 +2335,7 @@ async function analyzeCurrentFrame(forceInstant = false) {
       lowerOccluded,
       squinting,
     });
-    if (unified.s && (lowerOccluded || mouthActive || unified.z >= best.z - 0.15 || forceInstant)) {
+    if (unified.s && (lowerOccluded || mouthActive || isPhoto || unified.z >= best.z - 0.15 || forceInstant)) {
       best = unified;
       query = fTTA;
     }
@@ -1922,15 +2346,16 @@ async function analyzeCurrentFrame(forceInstant = false) {
     wideDesc: liveWideVec,
     upperDesc: liveUpperVec,
     geo: analysis?.geo || null,
-    photo: cropLiveThumb(scanCanvas, sb),
+    photo: cropLiveThumb(srcCanvas, sb),
     ts: Date.now(),
   };
 
   const ease = (cfg.thr - 0.50);
   const isUpper = best.channel === 'upper';
   const isUnified = best.channel === 'unified';
-  const minCos = Math.max(0.30, (isUnified ? 0.38 : isUpper ? 0.39 : 0.41) - ease * 0.55 - (forceInstant ? 0.02 : 0));
-  const minZ = Math.max(3.1, (isUnified ? 3.65 : isUpper ? 3.70 : 3.75) - ease * 3.0 - (forceInstant ? 0.15 : 0));
+  const snapBoost = (forceInstant || isPhoto) ? 0.02 : 0;
+  const minCos = Math.max(0.30, (isUnified ? 0.38 : isUpper ? 0.39 : 0.41) - ease * 0.55 - snapBoost);
+  const minZ = Math.max(3.1, (isUnified ? 3.65 : isUpper ? 3.70 : 3.75) - ease * 3.0 - ((forceInstant || isPhoto) ? 0.15 : 0));
   const minMargin = Math.max(0.58, (isUnified ? 0.80 : isUpper ? 0.82 : 0.85) - ease * 1.5);
 
   const veryStrong = best.s && best.cos >= 0.52 && best.z >= 4.6 && best.margin >= 1.25;
@@ -1940,16 +2365,20 @@ async function analyzeCurrentFrame(forceInstant = false) {
   if (veryStrong || verified) {
     const conf = Math.round(Math.max(66, Math.min(99, 55 + best.cos * 45)));
     const modeNote = isUpper ? ' (106 จุด · ช่วงตา/คิ้ว)' : isUnified ? ' (106 จุด · ทั้งหน้า+หู)' : ' (106 จุด · ArcFace)';
-    drawFaceOverlay(fullBox, overlayLm, scale, `${best.s._short} · ${conf}%`, 'hsl(150 62% 32%)', isUpper || lowerOccluded);
+    if (!isPhoto) {
+      drawFaceOverlay(fullBox, overlayLm, overlayScale, `${best.s._short} · ${conf}%`, 'hsl(150 62% 32%)', isUpper || lowerOccluded);
+    }
     $('#camHint').textContent = `ยืนยันตัวตนตรงกับ ${best.s.name}${modeNote}`;
 
     if (candidate.code === best.s.code) candidate.n++;
     else candidate = { code: best.s.code, n: 1 };
 
-    const cool = forceInstant ? 0 : (cooldown.get(best.s.code) || 0);
-    const needed = (veryStrong || forceInstant) ? 1 : 2;
+    const cool = (forceInstant || isPhoto) ? 0 : (cooldown.get(best.s.code) || 0);
+    const needed = (veryStrong || forceInstant || isPhoto) ? 1 : 2;
     if (candidate.n >= needed && !locked && Date.now() > cool) {
-      const methodLabel = isUpper ? 'สแกน 106 จุด (ช่วงตา/คิ้ว)' : isUnified ? 'สแกน 106 จุด (ทั้งหน้า+หู)' : 'สแกน 106 จุด + ArcFace';
+      const methodLabel = isPhoto
+        ? 'ถ่ายรูปสแกน 106 จุด'
+        : isUpper ? 'สแกน 106 จุด (ช่วงตา/คิ้ว)' : isUnified ? 'สแกน 106 จุด (ทั้งหน้า+หู)' : 'สแกน 106 จุด + ArcFace';
       selectStudent(best.s, { method: methodLabel, confidence: conf, liveDesc: lastLiveFace });
       feedback(true);
       return 'matched';
@@ -1959,19 +2388,19 @@ async function analyzeCurrentFrame(forceInstant = false) {
 
   candidate = { code: null, n: 0 };
   if (ambiguous) {
-    drawFaceOverlay(fullBox, overlayLm, scale, 'กำลังแยกจุดเด่น 106 จุด…', 'hsl(36 90% 44%)', isUpper || lowerOccluded);
+    if (!isPhoto) drawFaceOverlay(fullBox, overlayLm, overlayScale, 'กำลังแยกจุดเด่น 106 จุด…', 'hsl(36 90% 44%)', isUpper || lowerOccluded);
     if (!locked) {
       $('#camHint').textContent = 'ขยับเข้าใกล้และมองตรงอีกนิดเพื่อยืนยันตัวตน';
     }
     return 'ambiguous';
   }
 
-  drawFaceOverlay(fullBox, overlayLm, scale, 'ไม่พบในฐานข้อมูล', 'hsl(0 68% 48%)', lowerOccluded);
+  if (!isPhoto) drawFaceOverlay(fullBox, overlayLm, overlayScale, 'ไม่พบในฐานข้อมูล', 'hsl(0 68% 48%)', lowerOccluded);
   if (!locked) {
     if (isStudentMode()) {
       $('#camHint').textContent = 'ไม่พบใบหน้าในระบบ กรุณามองตรงที่กล้องอีกครั้ง หรือแจ้งคุณครูห้องพยาบาล';
     } else {
-      $('#camHint').textContent = forceInstant
+      $('#camHint').textContent = (forceInstant || isPhoto)
         ? 'ไม่ตรงกับนักเรียนในระบบ — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" หรือเพิ่มนักเรียนในแอดมิน'
         : 'ไม่พบรายชื่อที่ตรงกัน (ฐานข้อมูลปัจจุบันมี ม.6 · ใช้ช่องค้นหาด้านล่างได้)';
     }
@@ -1979,15 +2408,33 @@ async function analyzeCurrentFrame(forceInstant = false) {
   return 'unknown';
 }
 
+async function analyzeCurrentFrame(forceInstant = false) {
+  const v = $('#video');
+  if (v.readyState < 2 || !v.videoWidth || !v.videoHeight || !arcSess) return 'not_ready';
+  // Scale by max dimension so portrait phones (720x1280) stay as fast as landscape cameras
+  const maxDim = forceInstant ? 480 : ((cfg.lite || runtimeLiteDetector) ? 256 : 360);
+  const longest = Math.max(v.videoWidth, v.videoHeight);
+  const downScale = Math.min(1, maxDim / longest);
+  const targetW = Math.max(120, Math.round(v.videoWidth * downScale));
+  const targetH = Math.max(120, Math.round(v.videoHeight * downScale));
+  const overlayScale = v.videoWidth / targetW;
+  if (scanCanvas.width !== targetW || scanCanvas.height !== targetH) {
+    scanCanvas.width = targetW;
+    scanCanvas.height = targetH;
+  }
+  scanCtx.drawImage(v, 0, 0, targetW, targetH);
+  return analyzeCanvasFace(scanCanvas, scanCtx, { forceInstant, isPhoto: false, overlayScale });
+}
+
 async function runScanStep() {
   if (shouldPauseInference()) {
     scheduleScan(280);
     return;
   }
-  let nextDelay = cfg.lite ? 240 : 140;
+  let nextDelay = (cfg.lite || runtimeLiteDetector) ? 220 : 140;
   try {
     const res = await analyzeCurrentFrame(false);
-    if (res === 'no_face') nextDelay = emptyFrames > 12 ? 320 : 190;
+    if (res === 'no_face') nextDelay = emptyFrames > 12 ? 300 : 180;
     else if (res === 'confirming') nextDelay = 85;
   } catch (e) {
     console.warn(e);
@@ -1996,10 +2443,64 @@ async function runScanStep() {
   scheduleScan(nextDelay);
 }
 
-// Instant Tap-to-Scan button
+// Universal native-camera photo scan fallback (works on 100% of phones, including LINE/Messenger/FB in-app browsers)
+$('#photoScanInput').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  setCamStatus('กำลังวิเคราะห์ใบหน้าจากภาพถ่าย…', '');
+  try {
+    await preloadModels();
+    let srcEl = null;
+    let sw = 0, sh = 0;
+    let bitmap = null;
+    if (typeof createImageBitmap === 'function') {
+      try {
+        bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+        srcEl = bitmap;
+        sw = bitmap.width;
+        sh = bitmap.height;
+      } catch { bitmap = null; }
+    }
+    let objUrl = '';
+    if (!srcEl) {
+      objUrl = URL.createObjectURL(file);
+      const img = new Image();
+      await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = objUrl; });
+      srcEl = img;
+      sw = img.naturalWidth;
+      sh = img.naturalHeight;
+    }
+    const maxDim = 540;
+    const sc = Math.min(1, maxDim / Math.max(sw, sh));
+    const c = document.createElement('canvas');
+    c.width = Math.max(120, Math.round(sw * sc));
+    c.height = Math.max(120, Math.round(sh * sc));
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(srcEl, 0, 0, c.width, c.height);
+    if (bitmap) bitmap.close();
+    if (objUrl) URL.revokeObjectURL(objUrl);
+
+    const res = await analyzeCanvasFace(c, ctx, { forceInstant: true, isPhoto: true, overlayScale: 1 });
+    if (res === 'no_face') toast('ไม่พบใบหน้าชัดเจนในภาพ ลองถ่ายหน้าตรงในที่สว่างอีกครั้ง', 'bad');
+    else if (res === 'unknown' || res === 'ambiguous') toast('ไม่ตรงกับนักเรียนในฐานข้อมูล ลองถ่ายให้เห็นใบหน้าชัดขึ้นหรือแจ้งคุณครู', '');
+  } catch (err) {
+    console.error(err);
+    toast('ไม่สามารถวิเคราะห์รูปภาพได้ กรุณาลองใหม่อีกครั้ง', 'bad');
+  } finally {
+    if (cameraReady) setCamStatus('พร้อมสแกน 106 จุดอัตโนมัติ', 'live');
+    else setCamStatus('พร้อมถ่ายรูปสแกนด้วยกล้องมือถือ', '');
+  }
+});
+
+// Instant Tap-to-Scan button (also triggers native camera photo scan if live camera isn't active)
 $('#btnSnapScan').addEventListener('click', async () => {
-  if (!cameraReady || !modelsReady) {
-    toast('กล้องหรือโมเดลยังไม่พร้อมใช้งาน', 'bad');
+  if (!cameraReady) {
+    $('#photoScanInput').click();
+    return;
+  }
+  if (!modelsReady) {
+    toast('กำลังโหลดโมเดลสแกนใบหน้า กรุณารอสักครู่', '');
     return;
   }
   const btn = $('#btnSnapScan');
@@ -2011,7 +2512,7 @@ $('#btnSnapScan').addEventListener('click', async () => {
     else if (res === 'unknown') toast('ยังไม่ตรงกับฐานข้อมูล — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" ได้', '');
   } finally {
     btn.disabled = false;
-    if (cameraReady && !locked) setCamStatus('พร้อมสแกนใบหน้าและดวงตา', 'live');
+    if (cameraReady && !locked) setCamStatus('พร้อมสแกน 106 จุดอัตโนมัติ', 'live');
   }
 });
 
@@ -3582,13 +4083,16 @@ $('#btnEnrollCam').addEventListener('click', async () => {
   $('#enrollMsg').textContent = 'กำลังเปิดกล้อง…';
   try {
     await preloadModels();
-    enrollStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-      audio: false,
-    });
+    enrollStream = await acquireCameraStream('user', 640, 480);
     const v = $('#enrollVideo');
+    v.muted = true;
+    v.playsInline = true;
+    v.setAttribute('muted', '');
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', '');
     v.srcObject = enrollStream;
     await v.play();
+    await waitForVideoReady(v, 4000);
     $('#enrollPhoto').classList.add('hidden');
     v.classList.remove('hidden');
     $('#enrollOverlay').classList.remove('hidden');
@@ -3607,16 +4111,15 @@ async function extractFaceFromSource(sourceEl, srcW, srcH) {
   const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
   c.width = Math.round(srcW * scale);
   c.height = Math.round(srcH * scale);
-  const ctx = c.getContext('2d');
+  const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(sourceEl, 0, 0, c.width, c.height);
 
-  const det = await faceapi
-    .detectSingleFace(c, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.35 }))
-    .withFaceLandmarks();
+  const det = await detectBestFaceOnCanvas(c, { forceDual: true, withExpr: false });
   if (!det) return null;
 
   const b = det.detection.box;
-  const pts106 = await detect106FromCanvas(c, b);
+  let pts106 = null;
+  try { pts106 = await detect106FromCanvas(c, b); } catch { pts106 = null; }
   const pts5 = pts106 ? get5Pts106(pts106) : get5PtsFrom68(det.landmarks);
   const pts3 = pts106 ? get3Pts106(pts106) : get3PtsFrom68(det.landmarks);
 
