@@ -108,8 +108,14 @@ const DEFAULT_MEDS = [
 const DEFAULT_STUDENT_USER = 'นักเรียน';
 const DEFAULT_STUDENT_PASS = '12345678';
 const DEFAULT_ACCOUNTS = [
-  { id: 'admin-main', username: 'คุณครู', name: 'คุณครูห้องพยาบาล', role: 'admin', pin: '888888' },
+  { id: 'admin-main', username: 'คุณครู', name: 'คุณครู / พยาบาลห้องพยาบาล', role: 'admin', pin: '888888' },
+  { id: 'volunteer-rsr', username: 'ยุวอาสา', name: 'ยุวอาสา รสร', role: 'volunteer', pin: '112233' },
 ];
+function roleLabel(role) {
+  if (role === 'admin') return 'คุณครู / พยาบาลแอดมิน';
+  if (role === 'volunteer') return 'ยุวอาสา รสร';
+  return 'ครูเวร / เจ้าหน้าที่';
+}
 
 const cfg = Object.assign(
   {
@@ -139,11 +145,20 @@ function saveCfg() { LS.set('nr_cfg', cfg); }
 
 function getAccounts() {
   const list = LS.get('nr_accounts', null);
-  const raw = Array.isArray(list) && list.length ? list : DEFAULT_ACCOUNTS.map((a) => ({ ...a }));
-  return raw.map((a) => ({
+  let raw = Array.isArray(list) && list.length ? list : DEFAULT_ACCOUNTS.map((a) => ({ ...a }));
+  raw = raw.map((a) => ({
     ...a,
     username: a.username || (a.id === 'admin-main' ? 'คุณครู' : a.name),
   }));
+  // Auto-add default ยุวอาสา รสร account once on existing devices upgrading from older versions
+  if (!LS.get('nr_rsr_seeded', false)) {
+    if (!raw.some((a) => a.role === 'volunteer' || a.id === 'volunteer-rsr')) {
+      raw.push({ ...DEFAULT_ACCOUNTS[1] });
+      LS.set('nr_accounts', raw);
+    }
+    LS.set('nr_rsr_seeded', true);
+  }
+  return raw;
 }
 function setAccounts(list) { LS.set('nr_accounts', list); }
 
@@ -618,7 +633,8 @@ function authenticateCredentials(rawUser, rawPass) {
   const matched = accs.find((a) => {
     const uname = String(a.username || '').trim();
     const isMatchUser = uname === u || uname.toLowerCase() === u.toLowerCase()
-      || (a.id === 'admin-main' && (u.toLowerCase() === 'admin' || u === 'แอดมิน'));
+      || (a.id === 'admin-main' && (u.toLowerCase() === 'admin' || u === 'แอดมิน'))
+      || (a.id === 'volunteer-rsr' && (u === 'ยุวอาสา รสร' || u === 'รสร' || u.toLowerCase() === 'rsr'));
     return isMatchUser && String(a.pin) === p;
   });
   if (matched) {
@@ -630,6 +646,8 @@ function authenticateCredentials(rawUser, rawPass) {
 function applySessionRole(session) {
   currentSession = session;
   const stu = session.role === 'student';
+  const canManageOps = session.role === 'admin' || session.role === 'volunteer';
+  const isFullAdmin = session.role === 'admin';
   document.body.classList.toggle('role-student', stu);
   document.body.classList.toggle('role-teacher', !stu);
   $('#studentRolePill').classList.toggle('hidden', !stu);
@@ -637,9 +655,14 @@ function applySessionRole(session) {
   const idleP = $('.sheet .idle p');
   if (idleP) {
     idleP.textContent = stu
-      ? 'หันหน้าเข้าหากล้องเพื่อสแกนใบหน้าเข้า-ออกห้องพยาบาล'
-      : 'หันหน้าเข้าหากล้อง หรือค้นหาชื่อในช่องด้านล่างเพื่อบันทึกเข้า-ออก';
+      ? 'หันหน้าเข้าหากล้องเพื่อสแกนใบหน้าเข้า-ออกห้องพยาบาล (พี่พยาบาล/ยุวอาสาจะลงอาการและยาให้)'
+      : 'หันหน้าเข้าหากล้อง หรือค้นหาชื่อในช่องด้านล่างเพื่อลงอาการ/ยา หรือบันทึกเข้า-ออก';
   }
+
+  // Show/hide owner-only admin tabs (accounts & system) for volunteer vs full admin
+  $$('.admin-tabs button[data-atab="accounts"], .admin-tabs button[data-atab="system"]').forEach((b) => {
+    b.classList.toggle('hidden', !isFullAdmin);
+  });
 
   if (stu) {
     adminSession = null;
@@ -653,11 +676,15 @@ function applySessionRole(session) {
     cfg.staff = session.name;
     saveCfg();
     updateStaffChip();
-    if (session.role === 'admin') {
+    if (canManageOps) {
       adminSession = session;
       $('#adminGate').classList.add('hidden');
       $('#adminPanel').classList.remove('hidden');
-      $('#adminSessionInfo').textContent = `เข้าใช้งานโดย: ${session.name} (ชื่อผู้ใช้: ${session.username})`;
+      $('#adminSessionInfo').textContent = `เข้าใช้งานโดย: ${session.name} (${roleLabel(session.role)})`;
+      if (!isFullAdmin) {
+        $$('.admin-tabs button').forEach((x) => x.classList.toggle('active', x.dataset.atab === 'students'));
+        $$('.apane').forEach((p) => p.classList.toggle('active', p.dataset.apane === 'students'));
+      }
     } else {
       adminSession = null;
       $('#adminPanel').classList.add('hidden');
@@ -793,7 +820,8 @@ async function startApp() {
   updateQueueInfo();
   pullFromSheets(true);
   flushQueue();
-  setInterval(flushQueue, 30000);
+  setInterval(flushQueue, 20000);
+  if (!isStudentMode()) setInterval(() => pullFromSheets(true), 20000);
   window.addEventListener('online', () => { flushQueue(); pullFromSheets(true); });
 
   setCamStatus('กำลังโหลดโมเดลตรวจดวงตาและใบหน้า…', '');
@@ -1654,12 +1682,16 @@ function selectStudent(s, info) {
     histBar.classList.add('hidden');
   }
 
-  // Active in-room notice (all visit types require check-out)
+  // Active in-room notice vs 1-tap student kiosk check-in vs nurse full form
+  const stuMode = isStudentMode();
+  const showKioskIn = stuMode && !open;
+  $('#studentCheckinCard').classList.toggle('hidden', !showKioskIn);
   $('#restingNotice').classList.toggle('hidden', !open);
-  $('#recForm').classList.toggle('hidden', Boolean(open));
-  $('#sheetFoot').classList.toggle('hidden', Boolean(open));
+  $('#recForm').classList.toggle('hidden', Boolean(open) || stuMode);
+  $('#sheetFoot').classList.toggle('hidden', Boolean(open) || stuMode);
   if (open) {
-    const typeText = open.type || (open.bed ? 'นอนพัก' : 'เข้าใช้บริการ');
+    const isPending = !open.type || open.type === 'รอลงอาการ';
+    const typeText = isPending ? 'รอลงอาการ/ยา' : open.type;
     $('#restTypeLabel').textContent = `(${typeText})`;
     $('#restBedLabel').textContent = open.bed ? ` · ${open.bed}` : '';
     $('#restSince').textContent = `${open.timeIn} น.`;
@@ -1673,6 +1705,8 @@ function selectStudent(s, info) {
     $('#exitNoteInput').value = '';
     const isRestVisit = String(open.type || '').includes('นอนพัก') || Boolean(open.bed);
     $('#exitStatusSelect').value = isRestVisit ? 'อาการดีขึ้น กลับเข้าห้องเรียน' : 'รับบริการแล้ว กลับเข้าห้องเรียน';
+    const editBtnSpan = $('#btnEditCurrentOpen span');
+    if (editBtnSpan) editBtnSpan.textContent = isPending ? 'ลงอาการ / จ่ายยา / จัดเตียง' : 'แก้ไขอาการ / เพิ่มยาหรือเตียง';
   }
 
   if (cameraReady) setCamStatus(`เลือก: ${s._short}`, 'live');
@@ -1680,6 +1714,63 @@ function selectStudent(s, info) {
   renderBedPicker();
   $('.sheet-scroll').scrollTop = 0;
 }
+
+$('#btnStudentCancel').addEventListener('click', () => clearStudent(4000));
+$('#btnStudentCheckin').addEventListener('click', () => {
+  if (!locked) return;
+  if (openFor(locked.code)) {
+    toast('นักเรียนคนนี้อยู่ในห้องพยาบาลอยู่แล้ว', 'bad');
+    feedback(false);
+    return;
+  }
+  if (cfg.autoLearn && String(lockedInfo?.method || '').startsWith('สแกน') && (lockedInfo.confidence || 0) >= 68 && lockedInfo.liveDesc && locked.d.length < 5) {
+    appendLiveFaceToStudent(locked, lockedInfo.liveDesc, true);
+  }
+  const now = new Date();
+  const rec = {
+    action: 'add',
+    id: `${now.getTime().toString(36)}-${locked.code}`,
+    date: dateStr(now),
+    timeIn: timeStr(now),
+    timeOut: '',
+    duration: '',
+    code: locked.code,
+    name: locked.name,
+    room: locked.room,
+    advisor: locked.advisor || '',
+    bed: '',
+    type: 'รอลงอาการ',
+    symptom: '',
+    medicine: '',
+    temp: '',
+    bp: '',
+    referral: '',
+    exitStatus: '',
+    note: '',
+    method: lockedInfo?.method || 'สแกน ArcFace 512 มิติ',
+    confidence: lockedInfo?.confidence ?? '',
+    staff: 'นักเรียน (สแกนด้วยตนเอง)',
+  };
+  const o = getOpen();
+  o[rec.id] = {
+    id: rec.id, code: rec.code, name: rec.name, room: rec.room,
+    bed: '', type: 'รอลงอาการ', timeIn: rec.timeIn, date: rec.date,
+    startMs: now.getTime(), symptom: '', medicine: '',
+  };
+  setOpen(o);
+
+  const recs = getRecords();
+  const { action: _a, ...stored } = rec;
+  recs.unshift(stored);
+  saveRecords(recs);
+
+  enqueue(rec);
+  feedback(true);
+  toast(`บันทึกเข้าห้องพยาบาล ${locked._short || locked.name} แล้ว · กรุณาติดต่อพี่พยาบาล/ยุวอาสา`, 'ok');
+  clearStudent(8500);
+  renderRest();
+  renderHistory();
+});
 
 function clearStudent(coolMs = 0) {
   if (locked && coolMs) cooldown.set(locked.code, Date.now() + coolMs);
@@ -2009,15 +2100,17 @@ function renderRest() {
   box.innerHTML = list.map((r) => {
     const s = byCode.get(r.code);
     const m = mins(r.startMs);
+    const isPending = !r.type || r.type === 'รอลงอาการ';
     const carry = r.date !== today ? '<span class="tag warn">ค้างจากวันก่อน</span>' : '';
     const bedTag = r.bed ? `<span class="tag info">${esc(r.bed)}</span>` : '';
-    const typeLabel = r.type || (r.bed ? 'นอนพัก' : '');
-    const typeTag = typeLabel ? `<span class="tag">${esc(typeLabel)}</span>` : '';
+    const typeTag = isPending
+      ? '<span class="tag warn">รอลงอาการ/ยา</span>'
+      : `<span class="tag">${esc(r.type)}</span>`;
     const subParts = [r.room, `เข้า ${r.timeIn} น.`];
     if (r.symptom) subParts.push(r.symptom);
     if (r.medicine) subParts.push(`ยา: ${r.medicine}`);
     return `
-      <div class="rest-item" data-detail="${esc(r.id)}">
+      <div class="rest-item ${isPending ? 'pending-clinical' : ''}" data-detail="${esc(r.id)}">
         <img src="${s?.photo || AVATAR_FALLBACK}" alt="" width="52" height="52">
         <div>
           <div class="nm">${esc(r.name)} ${bedTag} ${typeTag} ${carry}</div>
@@ -2028,11 +2121,17 @@ function renderRest() {
             <svg class="ic"><use href="#i-clock"/></svg>
             <span class="dur-txt" data-start="${r.startMs}">${fmtDur(m)}</span>
           </span>
-          <button class="btn success xs" type="button" data-out="${esc(r.id)}">บันทึกออก</button>
+          <div class="side-btns">
+            <button class="btn ${isPending ? 'primary' : ''} xs" type="button" data-clinical="${esc(r.id)}">${isPending ? 'ลงอาการ/ยา' : 'แก้ไข/ยา'}</button>
+            <button class="btn success xs" type="button" data-out="${esc(r.id)}">บันทึกออก</button>
+          </div>
         </div>
       </div>`;
   }).join('');
 
+  $$('[data-clinical]', box).forEach((b) => {
+    b.addEventListener('click', (e) => { e.stopPropagation(); openDetailModal(b.dataset.clinical, true); });
+  });
   $$('[data-out]', box).forEach((b) => {
     b.addEventListener('click', (e) => { e.stopPropagation(); checkout(b.dataset.out); });
   });
@@ -2216,49 +2315,161 @@ function openDetailModal(id, editMode = false) {
   const body = $('#detailBody');
 
   if (editMode) {
-    $('#detailTitle').textContent = 'แก้ไขรายละเอียดรายการ';
+    const isPending = !rec.type || rec.type === 'รอลงอาการ';
+    $('#detailTitle').textContent = isPending ? `ลงอาการ / จ่ายยา: ${rec.name}` : 'แก้ไขรายละเอียดการดูแล';
+    const curTypes = new Set(String(rec.type || '').split(',').map((x) => x.trim()).filter((x) => x && x !== 'รอลงอาการ'));
+    const curRefs = new Set(String(rec.referral || '').split(',').map((x) => x.trim()).filter(Boolean));
+    const curSyms = new Set(String(rec.symptom || '').split(',').map((x) => x.trim()).filter(Boolean));
+    const curMeds = new Set(String(rec.medicine || '').split(',').map((x) => x.trim()).filter(Boolean));
+    const [bpS = '', bpD = ''] = String(rec.bp || '').split('/');
+
+    const openMap = getOpen();
+    const busyBeds = new Map();
+    for (const r of Object.values(openMap)) {
+      if (r.bed && r.id !== id) busyBeds.set(String(r.bed), r.name);
+    }
+    const bedHtml = [];
+    for (let i = 1; i <= cfg.beds; i++) {
+      const label = `เตียง ${i}`;
+      const busy = busyBeds.has(label);
+      const checked = rec.bed === label;
+      bedHtml.push(`
+        <label class="bed-opt ${busy ? 'occupied' : ''}">
+          <input type="radio" name="erBed" value="${label}" ${checked ? 'checked' : ''}>
+          <span>${label}<small>${busy ? 'ไม่ว่าง' : 'ว่าง'}</small></span>
+        </label>`);
+    }
+
     body.innerHTML = `
       <form id="editRecForm">
-        <div class="grid-form">
-          <label class="field"><span class="field-label">ประเภทบริการ</span>
-            <input id="erType" class="input" value="${esc(rec.type)}"></label>
-          <label class="field"><span class="field-label">เตียง</span>
-            <input id="erBed" class="input" value="${esc(rec.bed || '')}" placeholder="เช่น เตียง 1"></label>
-          <label class="field span2"><span class="field-label">อาการ / สาเหตุ</span>
-            <input id="erSymptom" class="input" value="${esc(rec.symptom || '')}"></label>
-          <label class="field span2"><span class="field-label">ยาที่ได้รับ</span>
-            <input id="erMed" class="input" value="${esc(rec.medicine || '')}"></label>
-          <label class="field"><span class="field-label">อุณหภูมิ (°C)</span>
-            <input id="erTemp" class="input" type="number" step="0.1" value="${esc(rec.temp || '')}"></label>
-          <label class="field"><span class="field-label">ความดัน (mmHg)</span>
-            <input id="erBp" class="input" value="${esc(rec.bp || '')}" placeholder="120/80"></label>
-          <label class="field span2"><span class="field-label">การส่งต่อ / แจ้ง</span>
-            <input id="erRef" class="input" value="${esc(rec.referral || '')}"></label>
-          <label class="field span2"><span class="field-label">สถานะตอนออก</span>
-            <input id="erExit" class="input" value="${esc(rec.exitStatus || '')}"></label>
-          <label class="field span2"><span class="field-label">หมายเหตุ</span>
-            <input id="erNote" class="input" value="${esc(rec.note || '')}"></label>
+        <div class="detail-hero" style="margin-bottom:10px">
+          <img src="${s?.photo || AVATAR_FALLBACK}" alt="" width="54" height="54">
+          <div>
+            <div class="st-name" style="font-size:16.5px">${esc(rec.name)}</div>
+            <div class="st-meta">รหัส ${esc(rec.code)} · ${esc(rec.room)} · เข้า ${esc(rec.timeIn || '-')} น.</div>
+          </div>
         </div>
+        ${(s?.allergy || s?.chronic) ? `<div class="allergy-banner"><svg class="ic"><use href="#i-alert"/></svg><div>${esc([s?.allergy ? `แพ้: ${s.allergy}` : '', s?.chronic ? `โรคประจำตัว: ${s.chronic}` : ''].filter(Boolean).join(' · '))}</div></div>` : ''}
+
+        <fieldset style="margin-top:6px">
+          <legend>ประเภทการดูแล / บริการ</legend>
+          <div class="types">
+            <label class="type"><input type="checkbox" name="erType" value="นอนพัก" ${curTypes.has('นอนพัก') ? 'checked' : ''}><span><svg><use href="#i-bed"/></svg>นอนพัก</span></label>
+            <label class="type"><input type="checkbox" name="erType" value="รับยา" ${curTypes.has('รับยา') ? 'checked' : ''}><span><svg><use href="#i-pill"/></svg>รับยา</span></label>
+            <label class="type"><input type="checkbox" name="erType" value="ทำแผล" ${curTypes.has('ทำแผล') ? 'checked' : ''}><span><svg><use href="#i-bandage"/></svg>ทำแผล</span></label>
+            <label class="type"><input type="checkbox" name="erType" value="วัดไข้/ความดัน" ${curTypes.has('วัดไข้/ความดัน') ? 'checked' : ''}><span><svg><use href="#i-thermo"/></svg>วัดไข้ · BP</span></label>
+          </div>
+        </fieldset>
+
+        <fieldset id="erBedBox" class="reveal ${curTypes.has('นอนพัก') || rec.bed ? 'show' : ''}">
+          <legend>เลือกเตียงนอนพัก</legend>
+          <div class="bed-picker">${bedHtml.join('')}</div>
+        </fieldset>
+
+        <fieldset>
+          <legend>อาการ / สาเหตุ</legend>
+          <div class="chips" id="erSymChips">${cfg.symptoms.map((x) => `<button type="button" class="${curSyms.has(x) ? 'on' : ''}">${esc(x)}</button>`).join('')}</div>
+          <input id="erSymptom" class="input" value="${esc(rec.symptom || '')}" placeholder="กดเลือกหรือพิมพ์อาการเพิ่มเติม">
+        </fieldset>
+
+        <fieldset id="erMedBox" class="reveal ${curTypes.has('รับยา') || rec.medicine ? 'show' : ''}">
+          <legend>ยาที่จ่ายให้</legend>
+          <div class="chips" id="erMedChips">${cfg.meds.map((x) => `<button type="button" class="${curMeds.has(x) ? 'on' : ''}">${esc(x)}</button>`).join('')}</div>
+          <input id="erMed" class="input" value="${esc(rec.medicine || '')}" placeholder="ชื่อยา และจำนวน เช่น 1 เม็ด">
+        </fieldset>
+
+        <fieldset id="erVitalBox" class="reveal ${curTypes.has('วัดไข้/ความดัน') || rec.temp || rec.bp ? 'show' : ''}">
+          <legend>สัญญาณชีพ</legend>
+          <div class="vitals">
+            <label class="field"><span class="field-label">อุณหภูมิ</span>
+              <span class="unit-input"><input id="erTemp" class="input" type="number" step="0.1" min="30" max="45" inputmode="decimal" value="${esc(rec.temp || '')}" placeholder="36.5"><i>°C</i></span></label>
+            <label class="field"><span class="field-label">ความดัน</span>
+              <span class="bp"><input id="erBpSys" class="input" type="number" inputmode="numeric" value="${esc(bpS === '-' ? '' : bpS)}" placeholder="120"><b>/</b><input id="erBpDia" class="input" type="number" inputmode="numeric" value="${esc(bpD === '-' ? '' : bpD)}" placeholder="80"><i>mmHg</i></span></label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>การส่งต่อ / แจ้ง</legend>
+          <div class="refs">
+            <label class="ref"><input type="checkbox" name="erRef" value="แจ้งผู้ปกครอง" ${curRefs.has('แจ้งผู้ปกครอง') ? 'checked' : ''}><span><svg class="ic"><use href="#i-phone"/></svg>แจ้งผู้ปกครอง</span></label>
+            <label class="ref"><input type="checkbox" name="erRef" value="ผู้ปกครองรับกลับบ้าน" ${curRefs.has('ผู้ปกครองรับกลับบ้าน') ? 'checked' : ''}><span><svg class="ic"><use href="#i-home"/></svg>รับกลับบ้าน</span></label>
+            <label class="ref"><input type="checkbox" name="erRef" value="ส่งต่อโรงพยาบาล" ${curRefs.has('ส่งต่อโรงพยาบาล') ? 'checked' : ''}><span><svg class="ic"><use href="#i-hospital"/></svg>ส่งโรงพยาบาล</span></label>
+            <label class="ref"><input type="checkbox" name="erRef" value="แจ้งครูที่ปรึกษา" ${curRefs.has('แจ้งครูที่ปรึกษา') ? 'checked' : ''}><span><svg class="ic"><use href="#i-user"/></svg>แจ้งครูที่ปรึกษา</span></label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>หมายเหตุ</legend>
+          <input id="erNote" class="input" value="${esc(rec.note || '')}" placeholder="รายละเอียดเพิ่มเติม (ถ้ามี)">
+        </fieldset>
+
+        ${!isActive ? `
+          <fieldset>
+            <legend>สถานะตอนออก</legend>
+            <input id="erExit" class="input" value="${esc(rec.exitStatus || '')}">
+          </fieldset>` : ''}
+
         <div class="dlg-foot">
           <button type="button" class="btn" id="btnCancelEditRec">ยกเลิก</button>
-          <button type="submit" class="btn primary"><svg class="ic"><use href="#i-save"/></svg>บันทึกการแก้ไข</button>
+          <button type="submit" class="btn primary"><svg class="ic"><use href="#i-save"/></svg>บันทึกอาการและการดูแล</button>
         </div>
       </form>`;
+
+    const syncErSections = () => {
+      const ts = $$('input[name="erType"]:checked', body).map((i) => i.value);
+      $('#erBedBox').classList.toggle('show', ts.includes('นอนพัก'));
+      $('#erMedBox').classList.toggle('show', ts.includes('รับยา') || Boolean($('#erMed').value.trim()));
+      $('#erVitalBox').classList.toggle('show', ts.includes('วัดไข้/ความดัน') || Boolean($('#erTemp').value.trim() || $('#erBpSys').value.trim()));
+      if (ts.includes('นอนพัก') && !$('input[name="erBed"]:checked', body)) {
+        const firstFree = $('label.bed-opt:not(.occupied) input[name="erBed"]', body);
+        if (firstFree) firstFree.checked = true;
+      }
+    };
+    $$('input[name="erType"]', body).forEach((i) => i.addEventListener('change', syncErSections));
+
+    const wireChips = (chipBoxId, inputId) => {
+      const cBox = $(chipBoxId);
+      const inp = $(inputId);
+      cBox.addEventListener('click', (e) => {
+        const b = e.target.closest('button');
+        if (!b) return;
+        const lbl = b.textContent.trim();
+        const parts = inp.value.split(',').map((x) => x.trim()).filter(Boolean);
+        const idx = parts.indexOf(lbl);
+        if (idx >= 0) { parts.splice(idx, 1); b.classList.remove('on'); }
+        else { parts.push(lbl); b.classList.add('on'); }
+        inp.value = parts.join(', ');
+      });
+    };
+    wireChips('#erSymChips', '#erSymptom');
+    wireChips('#erMedChips', '#erMed');
+
     $('#btnCancelEditRec').addEventListener('click', () => openDetailModal(id, false));
     $('#editRecForm').addEventListener('submit', (e) => {
       e.preventDefault();
       const recs = getRecords();
       const target = recs.find((x) => x.id === id);
       if (!target) return;
-      target.type = $('#erType').value.trim() || target.type;
-      target.bed = $('#erBed').value.trim();
+      const selTypes = $$('input[name="erType"]:checked', body).map((i) => i.value);
+      const medVal = $('#erMed').value.trim();
+      if (medVal && !selTypes.includes('รับยา')) selTypes.push('รับยา');
+      const tempVal = $('#erTemp').value.trim();
+      const sysVal = $('#erBpSys').value.trim();
+      const diaVal = $('#erBpDia').value.trim();
+      if ((tempVal || sysVal || diaVal) && !selTypes.includes('วัดไข้/ความดัน')) selTypes.push('วัดไข้/ความดัน');
+
+      target.type = selTypes.length ? selTypes.join(', ') : (target.type || 'รอลงอาการ');
+      target.bed = selTypes.includes('นอนพัก') ? ($('input[name="erBed"]:checked', body)?.value || '') : '';
       target.symptom = $('#erSymptom').value.trim();
-      target.medicine = $('#erMed').value.trim();
-      target.temp = $('#erTemp').value.trim();
-      target.bp = $('#erBp').value.trim();
-      target.referral = $('#erRef').value.trim();
-      target.exitStatus = $('#erExit').value.trim();
+      target.medicine = medVal;
+      target.temp = tempVal;
+      target.bp = (sysVal || diaVal) ? `${sysVal || '-'}/${diaVal || '-'}` : '';
+      target.referral = $$('input[name="erRef"]:checked', body).map((i) => i.value).join(', ');
+      if ($('#erExit')) target.exitStatus = $('#erExit').value.trim();
       target.note = $('#erNote').value.trim();
+      if (cfg.staff && (!target.staff || target.staff.includes('สแกนด้วยตนเอง'))) {
+        target.staff = cfg.staff;
+      }
       saveRecords(recs);
       const o = getOpen();
       if (o[id]) {
@@ -2269,7 +2480,7 @@ function openDetailModal(id, editMode = false) {
         setOpen(o);
       }
       enqueue({ action: 'update', ...target });
-      toast('อัปเดตรายละเอียดรายการแล้ว', 'ok');
+      toast('บันทึกอาการและข้อมูลการดูแลเรียบร้อย', 'ok');
       renderRest();
       renderHistory();
       if (locked && locked.code === target.code) selectStudent(locked, lockedInfo);
@@ -3161,7 +3372,7 @@ function renderAdminAccounts() {
       <div class="acc-row ${active ? 'active-acc' : ''}">
         <div>
           <b>${esc(a.name)}</b>
-          <span class="tag ${a.role === 'admin' ? 'pri' : ''}" style="margin-left:6px">${a.role === 'admin' ? 'คุณครูแอดมิน' : 'ครูเวร/เจ้าหน้าที่'}</span>
+          <span class="tag ${a.role === 'admin' ? 'pri' : a.role === 'volunteer' ? 'info' : ''}" style="margin-left:6px">${esc(roleLabel(a.role))}</span>
           ${active ? '<span class="tag ok" style="margin-left:4px">ผู้บันทึกปัจจุบัน</span>' : ''}
           <div class="muted sm" style="margin-top:2px">ชื่อผู้ใช้ล็อกอิน: <code>${esc(a.username)}</code></div>
         </div>
