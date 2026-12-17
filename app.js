@@ -161,9 +161,10 @@ function roleLabel(role) {
   return 'ครูเวร / เจ้าหน้าที่';
 }
 
+const DEFAULT_SYNC_URL = '';
 const cfg = Object.assign(
   {
-    url: '',
+    url: DEFAULT_SYNC_URL,
     staff: '',
     studentUser: DEFAULT_STUDENT_USER,
     studentPass: DEFAULT_STUDENT_PASS,
@@ -176,9 +177,24 @@ const cfg = Object.assign(
     beds: 6,
     symptoms: [...DEFAULT_SYMPTOMS],
     meds: [...DEFAULT_MEDS],
+    settingsUpdatedAt: 0,
   },
   LS.get('nr_cfg', {}),
 );
+if (!cfg.url && DEFAULT_SYNC_URL) cfg.url = DEFAULT_SYNC_URL;
+// Auto-link cross-device Google Sheets URL when opened via synced QR Code or share link (?sync=...)
+(() => {
+  try {
+    const u = new URL(window.location.href);
+    const syncParam = (u.searchParams.get('sync') || '').trim();
+    if (syncParam && /^https:\/\/script\.google\.com\/macros\/s\/.+\/exec(\?.*)?$/i.test(syncParam)) {
+      cfg.url = syncParam;
+      LS.set('nr_cfg', cfg);
+      u.searchParams.delete('sync');
+      window.history.replaceState({}, '', u.pathname + u.search + u.hash);
+    }
+  } catch { /* ignore */ }
+})();
 if (!Array.isArray(cfg.symptoms) || !cfg.symptoms.length) cfg.symptoms = [...DEFAULT_SYMPTOMS];
 if (!Array.isArray(cfg.meds) || !cfg.meds.length) cfg.meds = [...DEFAULT_MEDS];
 if (!cfg.beds || cfg.beds < 1) cfg.beds = 6;
@@ -1246,8 +1262,8 @@ async function startApp() {
     updateQueueInfo();
     pullFromSheets(true);
     flushQueue();
-    setInterval(() => { if (!document.hidden) flushQueue(); }, 20000);
-    if (!isStudentMode()) setInterval(() => { if (!document.hidden) pullFromSheets(true); }, 20000);
+    setInterval(() => { if (!document.hidden) flushQueue(); }, 10000);
+    setInterval(() => { if (!document.hidden) pullFromSheets(true); }, 8000);
     window.addEventListener('online', () => { flushQueue(); pullFromSheets(true); });
   }, 120);
 
@@ -1267,6 +1283,8 @@ async function startApp() {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       tick();
+      flushQueue();
+      pullFromSheets(true);
       setTimeout(recoverCamera, 250);
     }
   });
@@ -4355,7 +4373,7 @@ $('#btnExportCsv').addEventListener('click', () => {
   toast('ดาวน์โหลดไฟล์ CSV เรียบร้อย', 'ok');
 });
 
-/* ---------- Google Sheets Two-Way Sync ---------- */
+/* ---------- Google Sheets Real-Time Two-Way Sync (Mobile <-> Desktop) ---------- */
 function enqueue(item) {
   const q = LS.get('nr_queue', []);
   q.push(item);
@@ -4364,7 +4382,25 @@ function enqueue(item) {
   flushQueue();
 }
 
+function syncSettingsToSheets() {
+  if (!cfg.url) return;
+  cfg.settingsUpdatedAt = Date.now();
+  saveCfg();
+  enqueue({
+    action: 'saveSettings',
+    id: 'clinic_v1',
+    beds: cfg.beds,
+    symptoms: cfg.symptoms,
+    meds: cfg.meds,
+    studentUser: cfg.studentUser,
+    studentPass: cfg.studentPass,
+    accounts: getAccounts(),
+    updatedAt: cfg.settingsUpdatedAt,
+  });
+}
+
 let flushing = false;
+let pulling = false;
 function setBadge(text, kind, icon = 'i-cloud') {
   const b = $('#syncBadge');
   setUseIcon(b, icon);
@@ -4407,64 +4443,165 @@ async function flushQueue() {
   flushing = false;
   updateQueueInfo();
   renderHistory();
+  // Pull back latest state from other devices right after pushing
+  setTimeout(() => pullFromSheets(true), 250);
+}
+
+function mergeVecArrays(localArr, remoteArr, maxLen = 6) {
+  const a = Array.isArray(localArr) ? localArr : [];
+  const b = Array.isArray(remoteArr) ? remoteArr : [];
+  if (!b.length) return a;
+  if (!a.length) return b.slice(0, maxLen);
+  const seen = new Set(b.map((v) => (typeof v === 'string' ? v.slice(0, 32) : JSON.stringify(v).slice(0, 32))));
+  const out = b.slice();
+  for (const v of a) {
+    const sig = typeof v === 'string' ? v.slice(0, 32) : JSON.stringify(v).slice(0, 32);
+    if (!seen.has(sig)) { seen.add(sig); out.push(v); }
+  }
+  return out.slice(0, maxLen);
 }
 
 async function pullFromSheets(silent = false) {
-  if (!cfg.url || !navigator.onLine) return;
+  if (pulling || !cfg.url || !navigator.onLine) return;
+  pulling = true;
   try {
-    const [openRes, histRes, stRes] = await Promise.all([
-      fetch(`${cfg.url}?action=open`).then((r) => r.json()).catch(() => null),
-      fetch(`${cfg.url}?action=history&days=14`).then((r) => r.json()).catch(() => null),
-      fetch(`${cfg.url}?action=students`).then((r) => r.json()).catch(() => null),
-    ]);
+    const days = 14;
+    const sep = cfg.url.includes('?') ? '&' : '?';
+    let payload = await fetch(`${cfg.url}${sep}action=sync&days=${days}`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
+    // Graceful fallback if connected to an older Apps Script v2 deployment
+    if (!payload?.ok || !Array.isArray(payload.rows)) {
+      const [openRes, histRes, stRes] = await Promise.all([
+        fetch(`${cfg.url}${sep}action=open`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+        fetch(`${cfg.url}${sep}action=history&days=${days}`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+        fetch(`${cfg.url}${sep}action=students`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+      ]);
+      payload = {
+        ok: Boolean(openRes?.ok || histRes?.ok || stRes?.ok),
+        open: openRes?.ok ? openRes.open : null,
+        rows: histRes?.ok ? histRes.rows : null,
+        students: stRes?.ok ? stRes.students : null,
+        settings: null,
+      };
+    }
 
-    if (openRes?.ok && Array.isArray(openRes.open)) {
-      const o = getOpen();
-      let changed = false;
-      for (const r of openRes.open) {
-        if (!o[r.id]) {
-          const [h, m] = String(r.timeIn || '08:00').split(':').map(Number);
-          const start = new Date(`${r.date}T${String(h || 0).padStart(2, '0')}:${String(m || 0).padStart(2, '0')}:00+07:00`).getTime();
-          o[r.id] = {
-            id: r.id, code: r.code, name: r.name, room: r.room, bed: r.bed || '',
-            type: r.type || '', medicine: r.medicine || '',
-            timeIn: r.timeIn, date: r.date, startMs: Number.isFinite(start) ? start : Date.now(), symptom: r.symptom,
-          };
-          changed = true;
+    if (!payload?.ok) throw new Error('pull_failed');
+
+    const pendingQueue = LS.get('nr_queue', []);
+    const pendingRecIds = new Set(pendingQueue.filter((x) => x.id && x.action !== 'saveSettings').map((x) => x.id));
+    const pendingStudentCodes = new Set(pendingQueue.filter((x) => x.code && (x.action === 'upsertStudent' || x.action === 'deleteStudent')).map((x) => String(x.code)));
+    const pendingSettings = pendingQueue.some((x) => x.action === 'saveSettings');
+
+    // 1) Sync full history (including edits to symptoms/medicine/bed, checkouts, and remote deletions!)
+    if (Array.isArray(payload.rows)) {
+      const cutoffDate = new Date();
+      cutoffDate.setDate(cutoffDate.getDate() - (days - 1));
+      const cutoff = dateStr(cutoffDate);
+      const localRecs = getRecords();
+      const map = new Map();
+      // Keep records older than the 14-day sync window OR locally pending upload
+      for (const r of localRecs) {
+        if (!r?.id) continue;
+        if (r.date < cutoff || pendingRecIds.has(r.id)) map.set(r.id, r);
+      }
+      // Authoritative merge from Google Sheets for all non-pending records in the 14-day window
+      for (const row of payload.rows) {
+        if (!row?.id || pendingRecIds.has(row.id)) continue;
+        map.set(row.id, row);
+      }
+      const nextRecs = [...map.values()].sort((a, b) => (
+        `${b.date || ''} ${b.timeIn || ''}`.localeCompare(`${a.date || ''} ${a.timeIn || ''}`)
+      ));
+      saveRecords(nextRecs);
+    }
+
+    // 2) Sync active "อยู่ในห้องพยาบาล" list (reflects check-ins, edits, check-outs & deletions from all devices!)
+    if (Array.isArray(payload.open)) {
+      const prevOpen = getOpen();
+      const nextOpen = {};
+      // Keep unsent local check-ins until flushed
+      for (const [id, item] of Object.entries(prevOpen)) {
+        if (pendingRecIds.has(id)) nextOpen[id] = item;
+      }
+      for (const r of payload.open) {
+        if (!r?.id || pendingRecIds.has(r.id)) continue;
+        const [h, m] = String(r.timeIn || '08:00').split(':').map(Number);
+        const start = new Date(`${r.date}T${String(h || 0).padStart(2, '0')}:${String(m || 0).padStart(2, '0')}:00+07:00`).getTime();
+        nextOpen[r.id] = {
+          id: r.id,
+          code: r.code,
+          name: r.name,
+          room: r.room,
+          bed: r.bed || '',
+          type: r.type || '',
+          medicine: r.medicine || '',
+          timeIn: r.timeIn,
+          date: r.date,
+          startMs: prevOpen[r.id]?.startMs || (Number.isFinite(start) ? start : Date.now()),
+          symptom: r.symptom || '',
+        };
+      }
+      setOpen(nextOpen);
+    }
+
+    // 3) Sync custom students + newly learned 3-channel faces (mustache/hairstyle updates!) across devices
+    if (Array.isArray(payload.students) && payload.students.length) {
+      const custom = getCustomStudents();
+      let stChanged = false;
+      for (const s of payload.students) {
+        if (!s?.code || pendingStudentCodes.has(String(s.code))) continue;
+        const prev = custom[s.code];
+        const mergedD = mergeVecArrays(prev?.d, s.d, 6);
+        const mergedW = mergeVecArrays(prev?.w, s.w, 6);
+        const mergedU = mergeVecArrays(prev?.u, s.u, 6);
+        const nextSt = {
+          ...prev,
+          ...s,
+          d: mergedD,
+          w: mergedW,
+          u: mergedU,
+          g: s.g || prev?.g || null,
+          photo: s.photo || prev?.photo || '',
+          custom: true,
+        };
+        if (JSON.stringify(prev || null) !== JSON.stringify(nextSt)) {
+          custom[s.code] = nextSt;
+          stChanged = true;
         }
       }
-      if (changed) { setOpen(o); renderRest(); }
+      if (stChanged) {
+        setCustomStudents(custom);
+        rebuildStudentIndex();
+        if (adminSession && (activeTab === 'admin' || deskMode === 'admin')) renderAdminStudents();
+      }
     }
 
-    if (histRes?.ok && Array.isArray(histRes.rows)) {
-      const recs = getRecords();
-      const map = new Map(recs.map((x) => [x.id, x]));
-      const o = getOpen();
-      let openChanged = false;
-      for (const row of histRes.rows) {
-        if (!row.id) continue;
-        const prev = map.get(row.id);
-        if (!prev || (!prev.timeOut && row.timeOut)) map.set(row.id, row);
-        if (row.timeOut && o[row.id]) { delete o[row.id]; openChanged = true; }
+    // 4) Sync shared clinic settings & staff accounts (v3+)
+    if (payload.settings && !pendingSettings) {
+      const st = payload.settings;
+      const remoteTs = Number(st.updatedAt || 0);
+      if (remoteTs > Number(cfg.settingsUpdatedAt || 0)) {
+        if (st.beds >= 1 && st.beds <= 20) cfg.beds = Number(st.beds);
+        if (Array.isArray(st.symptoms) && st.symptoms.length) cfg.symptoms = st.symptoms;
+        if (Array.isArray(st.meds) && st.meds.length) cfg.meds = st.meds;
+        if (st.studentUser) cfg.studentUser = st.studentUser;
+        if (st.studentPass) cfg.studentPass = st.studentPass;
+        cfg.settingsUpdatedAt = remoteTs;
+        saveCfg();
+        if (Array.isArray(st.accounts) && st.accounts.length) setAccounts(st.accounts);
+        renderDynamicChips();
+        if (adminSession && (activeTab === 'admin' || deskMode === 'admin')) renderAdminView();
       }
-      if (openChanged) { setOpen(o); renderRest(); }
-      saveRecords([...map.values()]);
-      renderHistory();
     }
 
-    if (stRes?.ok && Array.isArray(stRes.students) && stRes.students.length) {
-      const custom = getCustomStudents();
-      for (const s of stRes.students) {
-        if (s.code && !custom[s.code]) custom[s.code] = s;
-      }
-      setCustomStudents(custom);
-      rebuildStudentIndex();
-      if (adminSession) renderAdminStudents();
-    }
-    if (!silent) toast('ดึงข้อมูลล่าสุดจาก Google Sheets เรียบร้อย', 'ok');
+    renderRest();
+    renderHistory();
+    updateQueueInfo();
+    if (!silent) toast('ซิงก์ข้อมูลล่าสุดกับ Google Sheets เรียบร้อย', 'ok');
   } catch (e) {
     console.warn(e);
     if (!silent) toast('ดึงข้อมูลจาก Google Sheets ไม่สำเร็จ', 'bad');
+  } finally {
+    pulling = false;
   }
 }
 
@@ -5054,11 +5191,11 @@ function renderAdminClinic() {
 
   $$('[data-del-sym]').forEach((b) => b.addEventListener('click', () => {
     cfg.symptoms.splice(+b.dataset.delSym, 1);
-    saveCfg(); renderAdminClinic(); renderDynamicChips();
+    saveCfg(); renderAdminClinic(); renderDynamicChips(); syncSettingsToSheets();
   }));
   $$('[data-del-med]').forEach((b) => b.addEventListener('click', () => {
     cfg.meds.splice(+b.dataset.delMed, 1);
-    saveCfg(); renderAdminClinic(); renderDynamicChips();
+    saveCfg(); renderAdminClinic(); renderDynamicChips(); syncSettingsToSheets();
   }));
 }
 
@@ -5068,6 +5205,7 @@ $('#btnSaveBeds').addEventListener('click', () => {
   saveCfg();
   renderRest();
   renderBedPicker();
+  syncSettingsToSheets();
   toast(`บันทึกจำนวนเตียงเป็น ${n} เตียงแล้ว`, 'ok');
 });
 
@@ -5077,7 +5215,7 @@ $('#addSymptomForm').addEventListener('submit', (e) => {
   if (!val || cfg.symptoms.includes(val)) return;
   cfg.symptoms.push(val);
   $('#newSymptom').value = '';
-  saveCfg(); renderAdminClinic(); renderDynamicChips();
+  saveCfg(); renderAdminClinic(); renderDynamicChips(); syncSettingsToSheets();
 });
 
 $('#addMedForm').addEventListener('submit', (e) => {
@@ -5086,7 +5224,7 @@ $('#addMedForm').addEventListener('submit', (e) => {
   if (!val || cfg.meds.includes(val)) return;
   cfg.meds.push(val);
   $('#newMed').value = '';
-  saveCfg(); renderAdminClinic(); renderDynamicChips();
+  saveCfg(); renderAdminClinic(); renderDynamicChips(); syncSettingsToSheets();
 });
 
 /* ---- Admin Tab 3: Teacher / Admin & Student Kiosk Accounts ---- */
@@ -5129,6 +5267,7 @@ function renderAdminAccounts() {
     if (clean.length < 4 || clean.length > 16) { toast('รหัสผ่านต้องมีความยาว 4–16 ตัวอักษรหรือตัวเลข', 'bad'); return; }
     a.pin = clean;
     setAccounts(listNow);
+    syncSettingsToSheets();
     toast(`เปลี่ยนรหัสผ่านของ ${a.name} เรียบร้อย`, 'ok');
   }));
   $$('[data-del-acc]').forEach((b) => b.addEventListener('click', () => {
@@ -5141,6 +5280,7 @@ function renderAdminAccounts() {
     }
     setAccounts(listNow.filter((x) => x.id !== b.dataset.delAcc));
     renderAdminAccounts();
+    syncSettingsToSheets();
     toast('ลบบัญชีเรียบร้อย', 'ok');
   }));
 }
@@ -5156,6 +5296,7 @@ $('#btnEditStudentPass').addEventListener('click', () => {
   cfg.studentPass = clean;
   saveCfg();
   renderAdminAccounts();
+  syncSettingsToSheets();
   toast('อัปเดตรหัสผ่านบัญชีนักเรียนเรียบร้อย', 'ok');
 });
 
@@ -5182,6 +5323,7 @@ $('#addAccountForm').addEventListener('submit', (e) => {
   setAccounts(list);
   $('#addAccountForm').reset();
   renderAdminAccounts();
+  syncSettingsToSheets();
   toast(`สร้างบัญชีคุณครู ${name} (${username}) เรียบร้อย`, 'ok');
 });
 
@@ -5220,9 +5362,23 @@ $('#btnSaveUrl').addEventListener('click', () => {
   cfg.url = $('#cfgUrl').value.trim();
   saveCfg();
   updateQueueInfo();
-  flushQueue();
-  pullFromSheets(true);
-  toast('บันทึก URL Google Sheets แล้ว', 'ok');
+  if (cfg.url) {
+    flushQueue();
+    pullFromSheets(false);
+  }
+  toast(cfg.url ? 'บันทึก URL และเริ่มซิงก์ Google Sheets แล้ว' : 'ล้าง URL Google Sheets แล้ว', 'ok');
+});
+
+$('#btnCopySyncLink').addEventListener('click', async () => {
+  const url = ($('#cfgUrl').value.trim() || cfg.url || '').trim();
+  if (!url) { toast('กรุณาวางและบันทึก URL Google Sheets ก่อน', 'bad'); return; }
+  if (url !== cfg.url) { cfg.url = url; saveCfg(); updateQueueInfo(); }
+  try {
+    await navigator.clipboard.writeText(getShareWebUrl());
+    toast('คัดลอกลิงก์เชื่อมเครื่องอื่นแล้ว — เปิดลิงก์นี้บนมือถือหรือคอมเพื่อซิงก์ทันที', 'ok');
+  } catch {
+    toast('คัดลอกไม่สำเร็จ — สามารถเปิด QR Code ให้มือถือสแกนแทนได้', 'bad');
+  }
 });
 
 $('#btnTest').addEventListener('click', async () => {
@@ -5250,7 +5406,7 @@ $('#btnCopyGas').addEventListener('click', async () => {
   try {
     const code = await (await fetch('./apps-script/Code.gs')).text();
     await navigator.clipboard.writeText(code);
-    toast('คัดลอกโค้ด Apps Script v2 แล้ว นำไปวางใน Google Sheets ได้เลย', 'ok');
+    toast('คัดลอกโค้ด Apps Script v3 แล้ว นำไปวางใน Google Sheets ได้เลย', 'ok');
   } catch {
     toast('ไม่สามารถคัดลอกอัตโนมัติได้ เปิดดูที่ไฟล์ apps-script/Code.gs', 'bad');
   }
@@ -5306,6 +5462,7 @@ function getShareWebUrl() {
   const u = new URL(window.location.href);
   u.search = '';
   u.hash = '';
+  if (cfg.url) u.searchParams.set('sync', cfg.url);
   return u.href;
 }
 

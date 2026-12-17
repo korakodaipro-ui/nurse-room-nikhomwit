@@ -1,6 +1,9 @@
 /**
- * ระบบบันทึกเข้า-ออกห้องพยาบาล (โรงเรียนนิคมวิทยา) — ตัวเชื่อม Google Sheets v2
- * รองรับ: บันทึกเข้า/ออก, แก้ไข/ลบรายการ, ดึงประวัติย้อนหลัง, ซิงก์นักเรียน/ใบหน้าจากระบบแอดมิน
+ * ระบบบันทึกเข้า-ออกห้องพยาบาล (โรงเรียนนิคมวิทยา) — ตัวเชื่อม Google Sheets v3
+ * รองรับซิงก์เรียลไทม์สองทางระหว่างมือถือและคอมพิวเตอร์ทุกเครื่อง:
+ * - บันทึกเข้า/ออก, แก้ไขอาการ/ยา/เตียง, ลบรายการ, ดึงประวัติย้อนหลัง
+ * - ซิงก์รายชื่อนักเรียนเพิ่มเติม + ใบหน้า 3 ช่อง (หน้าตรง/กว้าง/ช่วงตา-คิ้ว) + การจำหน้าใหม่
+ * - ซิงก์การตั้งค่าห้องพยาบาล (จำนวนเตียง รายการอาการ/ยา บัญชีเจ้าหน้าที่ รหัสนักเรียน)
  *
  * วิธีติดตั้ง (ทำครั้งเดียว):
  * 1. เปิด Google Sheet ที่ต้องการใช้บันทึก -> เมนู ส่วนขยาย (Extensions) -> Apps Script
@@ -14,6 +17,7 @@
 
 var LOG_SHEET = 'บันทึกห้องพยาบาล';
 var STUDENT_SHEET = 'นักเรียนเพิ่มเติม';
+var SETTINGS_SHEET = 'ตั้งค่าระบบ';
 var TZ = 'Asia/Bangkok';
 
 var LOG_HEADERS = [
@@ -40,7 +44,6 @@ function getLogSheet_() {
     sh.getRange('B:D').setNumberFormat('@');
     sh.getRange('F:F').setNumberFormat('@');
   } else if (sh.getLastColumn() < LOG_HEADERS.length) {
-    // อัปเกรดหัวคอลัมน์เพิ่มจากเวอร์ชันก่อนหน้าโดยไม่กระทบข้อมูลเดิม
     sh.getRange(1, 1, 1, LOG_HEADERS.length).setValues([LOG_HEADERS]);
     styleHeader_(sh, LOG_HEADERS.length, '#0b5c55');
   }
@@ -56,6 +59,17 @@ function getStudentSheet_() {
     styleHeader_(sh, STUDENT_HEADERS.length, '#1e3a5f');
     sh.getRange('A:A').setNumberFormat('@');
     sh.getRange('H:H').setNumberFormat('@');
+  }
+  return sh;
+}
+
+function getSettingsSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName(SETTINGS_SHEET);
+  if (!sh) sh = ss.insertSheet(SETTINGS_SHEET);
+  if (sh.getLastRow() === 0) {
+    sh.appendRow(['คีย์', 'ข้อมูล', 'อัปเดตล่าสุด']);
+    styleHeader_(sh, 3, '#334155');
   }
   return sh;
 }
@@ -76,11 +90,24 @@ function json_(obj) {
 function doGet(e) {
   var p = (e && e.parameter) || {};
   var action = p.action || 'ping';
+  if (action === 'sync') {
+    var days = Number(p.days || 14);
+    return json_({
+      ok: true,
+      version: 3,
+      ts: Date.now(),
+      open: listOpen_(),
+      rows: listHistory_(days, ''),
+      students: listStudents_(),
+      settings: getSettings_()
+    });
+  }
   if (action === 'open') return json_({ ok: true, open: listOpen_() });
   if (action === 'today') return json_({ ok: true, rows: listHistory_(1, '') });
   if (action === 'history') return json_({ ok: true, rows: listHistory_(Number(p.days || 14), p.date || '') });
   if (action === 'students') return json_({ ok: true, students: listStudents_() });
-  return json_({ ok: true, version: 2, sheet: SpreadsheetApp.getActiveSpreadsheet().getName() });
+  if (action === 'settings') return json_({ ok: true, settings: getSettings_() });
+  return json_({ ok: true, version: 3, sheet: SpreadsheetApp.getActiveSpreadsheet().getName() });
 }
 
 function doPost(e) {
@@ -96,9 +123,10 @@ function doPost(e) {
       else if (it.action === 'delete') results.push(deleteLog_(it));
       else if (it.action === 'upsertStudent') results.push(upsertStudent_(it));
       else if (it.action === 'deleteStudent') results.push(deleteStudent_(it));
+      else if (it.action === 'saveSettings') results.push(saveSettings_(it));
       else results.push(addLog_(it));
     });
-    return json_({ ok: true, results: results });
+    return json_({ ok: true, version: 3, results: results });
   } catch (err) {
     return json_({ ok: false, error: String(err) });
   } finally {
@@ -207,10 +235,11 @@ function listHistory_(days, exactDate) {
 
 function upsertStudent_(s) {
   var sh = getStudentSheet_();
+  var faceBundle = { d: s.d || [], w: s.w || [], u: s.u || [] };
   var rowVals = [
     s.code, s.name, s.room || '', s.no || '', s.advisor || '',
     s.allergy || '', s.chronic || '', s.phone || '',
-    s.photo || '', JSON.stringify(s.d || []), JSON.stringify(s.g || null),
+    s.photo || '', JSON.stringify(faceBundle), JSON.stringify(s.g || null),
     Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm')
   ];
   var row = findRowByCol1_(sh, s.code);
@@ -233,12 +262,52 @@ function listStudents_() {
   if (last < 2) return [];
   var vals = sh.getRange(2, 1, last - 1, STUDENT_HEADERS.length).getDisplayValues();
   return vals.filter(function (v) { return !!v[0]; }).map(function (v) {
-    var d = [], g = null;
-    try { d = JSON.parse(v[9] || '[]'); } catch (e) {}
+    var d = [], w = [], u = [], g = null;
+    try {
+      var parsed = JSON.parse(v[9] || '[]');
+      if (Array.isArray(parsed)) {
+        d = parsed;
+      } else if (parsed && typeof parsed === 'object') {
+        d = Array.isArray(parsed.d) ? parsed.d : [];
+        w = Array.isArray(parsed.w) ? parsed.w : [];
+        u = Array.isArray(parsed.u) ? parsed.u : [];
+      }
+    } catch (e) {}
     try { g = JSON.parse(v[10] || 'null'); } catch (e) {}
     return {
       code: v[0], name: v[1], room: v[2], no: v[3], advisor: v[4],
-      allergy: v[5], chronic: v[6], phone: v[7], photo: v[8], d: d, g: g, custom: true
+      allergy: v[5], chronic: v[6], phone: v[7], photo: v[8],
+      d: d, w: w, u: u, g: g, updatedAt: v[11] || '', custom: true
     };
   });
+}
+
+function saveSettings_(payload) {
+  var sh = getSettingsSheet_();
+  var key = 'clinic_v1';
+  var obj = {
+    beds: payload.beds,
+    symptoms: payload.symptoms,
+    meds: payload.meds,
+    studentUser: payload.studentUser,
+    studentPass: payload.studentPass,
+    accounts: payload.accounts,
+    updatedAt: payload.updatedAt || Date.now()
+  };
+  var nowStr = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
+  var row = findRowByCol1_(sh, key);
+  if (row > 0) sh.getRange(row, 1, 1, 3).setValues([[key, JSON.stringify(obj), nowStr]]);
+  else sh.appendRow([key, JSON.stringify(obj), nowStr]);
+  return { id: key, status: 'settings_saved' };
+}
+
+function getSettings_() {
+  var sh = getSettingsSheet_();
+  var row = findRowByCol1_(sh, 'clinic_v1');
+  if (row < 0) return null;
+  try {
+    return JSON.parse(sh.getRange(row, 2).getDisplayValue() || 'null');
+  } catch (e) {
+    return null;
+  }
 }

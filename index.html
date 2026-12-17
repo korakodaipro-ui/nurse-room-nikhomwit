@@ -367,7 +367,8 @@ try {
           </div>
 
           <div class="admin-card">
-            <h3>เชื่อมต่อ Google Sheets</h3>
+            <h3>เชื่อมต่อ Google Sheets (ซิงก์มือถือและคอมแบบเรียลไทม์)</h3>
+            <p class="muted sm">วาง URL ของ Apps Script แล้วบันทึก จากนั้นกดคัดลอกลิงก์เชื่อมเครื่องอื่น หรือเปิด QR Code ให้มือถือสแกน ข้อมูลจะซิงก์ตรงกันทุกเครื่องอัตโนมัติทุก 8 วินาที</p>
             <label class="field"><span class="field-label">URL ของ Google Apps Script (ลงท้ายด้วย /exec)</span>
               <span class="input-icon"><svg class="ic"><use href="#i-sheet"/></svg>
                 <input id="cfgUrl" type="url" placeholder="https://script.google.com/macros/s/…/exec"></span></label>
@@ -375,7 +376,8 @@ try {
               <button class="btn sm primary" type="button" id="btnSaveUrl">บันทึก URL</button>
               <button class="btn sm" type="button" id="btnTest">ทดสอบเชื่อมต่อ</button>
               <button class="btn sm" type="button" id="btnPullSheets"><svg class="ic"><use href="#i-refresh"/></svg>ดึงข้อมูลจากชีต</button>
-              <button class="btn sm" type="button" id="btnCopyGas"><svg class="ic"><use href="#i-copy"/></svg>คัดลอกโค้ด Apps Script</button>
+              <button class="btn sm" type="button" id="btnCopySyncLink"><svg class="ic"><use href="#i-copy"/></svg>คัดลอกลิงก์เชื่อมเครื่องอื่น</button>
+              <button class="btn sm" type="button" id="btnCopyGas"><svg class="ic"><use href="#i-copy"/></svg>คัดลอกโค้ด Apps Script v3</button>
             </div>
             <p id="testMsg" class="msg"></p>
           </div>
