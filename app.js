@@ -2085,38 +2085,55 @@ function bestUnifiedMatch(fullVec, wideVec, upperVec, liveGeo, { mouthActive = f
   const qMeanU = qCntU >= 2 ? qSumU / qCntU : 0;
   const qStdU = qCntU >= 2 ? Math.sqrt(Math.max(0.0016, qSum2U / qCntU - qMeanU * qMeanU)) : 0.1;
 
-  // Expression- and occlusion-adaptive channel weights
-  const wFull = lowerOccluded ? 0.14 : mouthActive ? 0.36 : 0.48;
-  const wWide = lowerOccluded ? 0.22 : mouthActive ? 0.24 : 0.26;
-  const wUpper = lowerOccluded ? 0.64 : mouthActive ? 0.40 : 0.26;
+  // Expression-, hairstyle-, mustache-, and occlusion-adaptive channel fusion:
+  // - If wide (hair+ears) drops sharply below inner-face (new haircut/bangs), suppress wide weight so hair never hurts match
+  // - If upper (mustache/beard-free eyes+brows+nose) clearly outperforms full, shift weight toward upper automatically
+  const baseWFull = lowerOccluded ? 0.14 : mouthActive ? 0.36 : 0.46;
+  const baseWWide = lowerOccluded ? 0.20 : mouthActive ? 0.22 : 0.24;
+  const baseWUpper = lowerOccluded ? 0.66 : mouthActive ? 0.42 : 0.30;
 
   let b1 = { i: -1, z: -99, cos: -1, cenCos: -1 };
   let b2 = { i: -1, z: -99, cos: -1, cenCos: -1 };
+  let f1 = { i: -1, z: -99, cos: -1, cenCos: -1 };
+  let f2 = { i: -1, z: -99, cos: -1, cenCos: -1 };
   let u1 = { i: -1, z: -99, cos: -1, cenCos: -1 };
   let u2 = { i: -1, z: -99, cos: -1, cenCos: -1 };
 
   for (let i = 0; i < N; i++) {
     if (!fullHasVec[i] || maxCenCosBuf[i] < -5) continue;
     const zF = 0.5 * ((maxCenCosBuf[i] - qMeanF) / qStdF + (maxCenCosBuf[i] - fullStuMean[i]) / (fullStuStd[i] || 0.08));
-    let wSum = wFull;
-    let zSum = wFull * zF;
-    let cSum = wFull * maxRawCosBuf[i];
-    if (hasW && wideHasVec[i] && wideCenCosBuf[i] > -5 && qCntW >= 2) {
-      const zW = 0.5 * ((wideCenCosBuf[i] - qMeanW) / qStdW + (wideCenCosBuf[i] - wideStuMean[i]) / (wideStuStd[i] || 0.08));
-      wSum += wWide; zSum += wWide * zW; cSum += wWide * wideRawCosBuf[i];
-    }
-    if (hasU && upperHasVec[i] && upperCenCosBuf[i] > -5 && qCntU >= 2) {
-      const zU = 0.5 * ((upperCenCosBuf[i] - qMeanU) / qStdU + (upperCenCosBuf[i] - upperStuMean[i]) / (upperStuStd[i] || 0.08));
-      wSum += wUpper; zSum += wUpper * zU; cSum += wUpper * upperRawCosBuf[i];
+    if (zF > f1.z) { f2 = f1; f1 = { i, z: zF, cos: maxRawCosBuf[i], cenCos: maxCenCosBuf[i] }; }
+    else if (zF > f2.z) { f2 = { i, z: zF, cos: maxRawCosBuf[i], cenCos: maxCenCosBuf[i] }; }
+
+    const validW = hasW && wideHasVec[i] && wideCenCosBuf[i] > -5 && qCntW >= 2;
+    const validU = hasU && upperHasVec[i] && upperCenCosBuf[i] > -5 && qCntU >= 2;
+    const zW = validW ? 0.5 * ((wideCenCosBuf[i] - qMeanW) / qStdW + (wideCenCosBuf[i] - wideStuMean[i]) / (wideStuStd[i] || 0.08)) : -99;
+    const zU = validU ? 0.5 * ((upperCenCosBuf[i] - qMeanU) / qStdU + (upperCenCosBuf[i] - upperStuMean[i]) / (upperStuStd[i] || 0.08)) : -99;
+
+    if (validU) {
       if (zU > u1.z) { u2 = u1; u1 = { i, z: zU, cos: upperRawCosBuf[i], cenCos: upperCenCosBuf[i] }; }
       else if (zU > u2.z) { u2 = { i, z: zU, cos: upperRawCosBuf[i], cenCos: upperCenCosBuf[i] }; }
     }
+
+    const coreZ = validU ? Math.max(zF, zU) : zF;
+    const mustacheShift = !lowerOccluded && validU && (zU > zF + 0.25);
+    const wFull = mustacheShift ? 0.34 : baseWFull;
+    const wUpper = mustacheShift ? 0.61 : baseWUpper;
+    const wWide = !validW ? 0 : (zW < coreZ - 0.55) ? 0.05 : (zW < coreZ - 0.25) ? 0.14 : baseWWide;
+
+    let wSum = wFull;
+    let zSum = wFull * zF;
+    let cSum = wFull * maxRawCosBuf[i];
+    if (validW) { wSum += wWide; zSum += wWide * zW; cSum += wWide * wideRawCosBuf[i]; }
+    if (validU) { wSum += wUpper; zSum += wUpper * zU; cSum += wUpper * upperRawCosBuf[i]; }
+
     const z = zSum / wSum;
     const cos = cSum / wSum;
     if (z > b1.z) { b2 = b1; b1 = { i, z, cos, cenCos: maxCenCosBuf[i] }; }
     else if (z > b2.z) { b2 = { i, z, cos, cenCos: maxCenCosBuf[i] }; }
   }
 
+  const agreeFU = Boolean(f1.i >= 0 && f1.i === u1.i && f1.i === b1.i);
   const fused = {
     s: b1.i >= 0 ? students[b1.i] : null,
     cos: b1.cos,
@@ -2124,6 +2141,7 @@ function bestUnifiedMatch(fullVec, wideVec, upperVec, liveGeo, { mouthActive = f
     z: b1.z,
     margin: b1.z - b2.z,
     channel: 'unified',
+    agreeFU,
   };
   const upperOnly = {
     s: u1.i >= 0 ? students[u1.i] : null,
@@ -2132,13 +2150,25 @@ function bestUnifiedMatch(fullVec, wideVec, upperVec, liveGeo, { mouthActive = f
     z: u1.z,
     margin: u1.z - u2.z,
     channel: 'upper',
+    agreeFU: Boolean(f1.i >= 0 && f1.i === u1.i),
+  };
+  const fullOnly = {
+    s: f1.i >= 0 ? students[f1.i] : null,
+    cos: f1.cos,
+    cenCos: f1.cenCos,
+    z: f1.z,
+    margin: f1.z - f2.z,
+    channel: 'full',
+    agreeFU: Boolean(f1.i >= 0 && f1.i === u1.i),
   };
 
-  // Automatic self-rescue for heavy masks, bandages, or wide smiles/grimaces without any mode toggle:
-  // If rigid upper-face (eyes/brows/nose) has clearly stronger identity proof than full-face fusion, promote it automatically
-  const upperStrong = upperOnly.s && upperOnly.cos >= 0.42 && upperOnly.z >= 3.85 && upperOnly.margin >= 0.88;
-  if (upperStrong && (lowerOccluded ? upperOnly.z >= fused.z - 0.10 : (upperOnly.z > fused.z + 0.18 || (fused.cos < 0.40 && upperOnly.cos >= fused.cos + 0.06)))) {
+  // Automatic self-rescue for mustaches/beards, masks/bandages, or dramatic hairstyle/bangs changes:
+  const upperStrong = upperOnly.s && upperOnly.cos >= 0.33 && upperOnly.z >= 3.85 && upperOnly.margin >= 1.00;
+  if (upperStrong && (lowerOccluded ? upperOnly.z >= fused.z - 0.10 : (upperOnly.z > fused.z + 0.12 || (fused.cos < 0.36 && upperOnly.cos >= fused.cos + 0.03)))) {
     return upperOnly;
+  }
+  if (fullOnly.s && fullOnly.cos >= 0.35 && fullOnly.z >= 3.90 && fullOnly.margin >= 0.95 && fullOnly.z > fused.z + 0.15) {
+    return fullOnly;
   }
   return fused;
 }
@@ -2973,7 +3003,8 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
   const isLandslide = !isPhoto && !lowerOccluded && best.s && best.cos >= 0.52 && best.z >= 4.65 && best.margin >= 1.35;
 
   // Progressive Stage 2 (2x faster on mobile): run minimum extra ONNX passes needed to lock cleanly
-  if (!isLandslide && (forceInstant || isPhoto || lowerOccluded || mouthActive || best.cos >= 0.26)) {
+  // Lower entry gate (cos >= 0.16 || z >= 2.2) ensures mustache-free upper-face ALWAYS runs when hair/facial hair changed!
+  if (!isLandslide && (forceInstant || isPhoto || lowerOccluded || mouthActive || best.cos >= 0.16 || best.z >= 2.2)) {
     let uVec = upperRefStudentIdx.length
       ? await embedArcFaceAligned(srcCanvas, pts3, ARC_DST_UPPER, { flip: false, maskLower: true })
       : null;
@@ -3010,15 +3041,29 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
         squinting,
       });
 
-      // Only pay for extra Flip-TTA pass when borderline or on explicit Snap/Photo Scan
-      if (forceInstant || isPhoto || (unified.s && unified.cos >= 0.34 && (unified.cos < 0.44 || unified.z < 4.1 || unified.margin < 0.95))) {
-        const rawFlip = await embedArcFaceAligned(srcCanvas, fullPts, fullDst, { flip: true, maskLower: false });
+      // Run Flip-TTA on BOTH full and mustache-free upper when borderline (helps facial hair, bangs, & classroom shadows!)
+      if (forceInstant || isPhoto || (unified.s && unified.cos >= 0.28 && (unified.cos < 0.42 || unified.z < 4.05 || unified.margin < 1.05))) {
+        const [rawFlip, uFlip] = await Promise.all([
+          embedArcFaceAligned(srcCanvas, fullPts, fullDst, { flip: true, maskLower: false }),
+          uVec ? embedArcFaceAligned(srcCanvas, pts3, ARC_DST_UPPER, { flip: true, maskLower: true }) : Promise.resolve(null),
+        ]);
         if (rawFlip) {
           fVec = new Float32Array(DIM);
           let n = 0;
           for (let i = 0; i < DIM; i++) { const vv = query[i] + rawFlip[i]; fVec[i] = vv; n += vv * vv; }
           n = Math.sqrt(n) || 1;
           for (let i = 0; i < DIM; i++) fVec[i] /= n;
+        }
+        if (uVec && uFlip) {
+          const uFused = new Float32Array(DIM);
+          let n = 0;
+          for (let i = 0; i < DIM; i++) { const vv = uVec[i] + uFlip[i]; uFused[i] = vv; n += vv * vv; }
+          n = Math.sqrt(n) || 1;
+          for (let i = 0; i < DIM; i++) uFused[i] /= n;
+          uVec = uFused;
+          liveUpperVec = encodeVecQ16(uVec);
+        }
+        if (rawFlip || uFlip) {
           unified = bestUnifiedMatch(fVec, wVec, uVec, analysis?.geo || null, {
             mouthActive,
             lowerOccluded,
@@ -3047,13 +3092,19 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
   const isUpper = best.channel === 'upper';
   const isUnified = best.channel === 'unified';
   const snapBoost = (forceInstant || isPhoto) ? 0.02 : 0;
-  const minCos = Math.max(0.30, (isUnified ? 0.38 : isUpper ? 0.39 : 0.41) - ease * 0.55 - snapBoost);
-  const minZ = Math.max(3.1, (isUnified ? 3.65 : isUpper ? 3.70 : 3.75) - ease * 3.0 - ((forceInstant || isPhoto) ? 0.15 : 0));
-  const minMargin = Math.max(0.58, (isUnified ? 0.80 : isUpper ? 0.82 : 0.85) - ease * 1.5);
+  const minCos = Math.max(0.30, (isUnified ? 0.35 : isUpper ? 0.36 : 0.38) - ease * 0.55 - snapBoost);
+  const minZ = Math.max(3.2, (isUnified ? 3.65 : isUpper ? 3.70 : 3.75) - ease * 3.0 - ((forceInstant || isPhoto) ? 0.15 : 0));
+  const minMargin = Math.max(0.65, (isUnified ? 0.80 : isUpper ? 0.82 : 0.85) - ease * 1.5);
 
   const veryStrong = best.s && best.cos >= 0.46 && best.z >= 4.25 && best.margin >= 1.10;
-  const verified = best.s && best.cos >= minCos && best.z >= minZ && best.margin >= minMargin;
-  const ambiguous = best.s && best.cos >= 0.33 && best.z >= 3.0 && !verified;
+  // Appearance-change rescue (heavy mustache/beard + new hairstyle/bangs):
+  // Requires strict Z & margin far above held-out impostor ceiling (maxZ=3.37, maxMargin=0.96) + cross-channel agreement
+  const appearRescue = best.s && (
+    (best.agreeFU && best.cos >= 0.30 && best.z >= 3.75 && best.margin >= 1.05)
+    || (best.cos >= 0.31 && best.z >= 4.10 && best.margin >= 1.25)
+  );
+  const verified = (best.s && best.cos >= minCos && best.z >= minZ && best.margin >= minMargin) || appearRescue;
+  const ambiguous = best.s && best.cos >= 0.28 && best.z >= 2.9 && !verified;
 
   if (veryStrong || verified) {
     const conf = Math.round(Math.max(66, Math.min(99, 55 + best.cos * 45)));
@@ -3370,7 +3421,7 @@ $('#btnStudentCheckin').addEventListener('click', () => {
     feedback(false);
     return;
   }
-  if (cfg.autoLearn && String(lockedInfo?.method || '').startsWith('สแกน') && (lockedInfo.confidence || 0) >= 68 && lockedInfo.liveDesc && locked.d.length < 5) {
+  if (cfg.autoLearn && String(lockedInfo?.method || '').startsWith('สแกน') && (lockedInfo.confidence || 0) >= 62 && lockedInfo.liveDesc && locked.d.length < 6) {
     appendLiveFaceToStudent(locked, lockedInfo.liveDesc, true);
   }
   const now = new Date();
@@ -3598,7 +3649,7 @@ $('#recForm').addEventListener('submit', (e) => {
   }
 
   // Gentle auto-learning: if high-confidence live face was scanned and student has < 5 samples, remember real-room lighting angle
-  if (cfg.autoLearn && String(lockedInfo?.method || '').startsWith('สแกน') && (lockedInfo.confidence || 0) >= 68 && lockedInfo.liveDesc && locked.d.length < 5) {
+  if (cfg.autoLearn && String(lockedInfo?.method || '').startsWith('สแกน') && (lockedInfo.confidence || 0) >= 62 && lockedInfo.liveDesc && locked.d.length < 6) {
     appendLiveFaceToStudent(locked, lockedInfo.liveDesc, true);
   }
 
