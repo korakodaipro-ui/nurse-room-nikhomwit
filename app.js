@@ -161,7 +161,7 @@ function roleLabel(role) {
   return 'ครูเวร / เจ้าหน้าที่';
 }
 
-const DEFAULT_SYNC_URL = '';
+const DEFAULT_SYNC_URL = 'kvdb:Vh4akTy2RAgezZxg8ckgq';
 const cfg = Object.assign(
   {
     url: DEFAULT_SYNC_URL,
@@ -187,7 +187,7 @@ if (!cfg.url && DEFAULT_SYNC_URL) cfg.url = DEFAULT_SYNC_URL;
   try {
     const u = new URL(window.location.href);
     const syncParam = (u.searchParams.get('sync') || '').trim();
-    if (syncParam && /^https:\/\/script\.google\.com\/macros\/s\/.+\/exec(\?.*)?$/i.test(syncParam)) {
+    if (syncParam && (/^kvdb:[A-Za-z0-9_-]+$/.test(syncParam) || /^https:\/\/script\.google\.com\/macros\/s\/.+\/exec(\?.*)?$/i.test(syncParam))) {
       cfg.url = syncParam;
       LS.set('nr_cfg', cfg);
       u.searchParams.delete('sync');
@@ -1284,7 +1284,9 @@ async function startApp() {
     pullFromSheets(true);
     flushQueue();
     setInterval(() => { if (!document.hidden) flushQueue(); }, 5000);
-    setInterval(() => { if (!document.hidden) pullFromSheets(true); }, 3000);
+    const pollDelay = () => (isKvdbUrl(cfg.url) ? 10000 : 3000);
+    const pollLoop = () => { if (!document.hidden) pullFromSheets(true); setTimeout(pollLoop, pollDelay()); };
+    setTimeout(pollLoop, pollDelay());
     window.addEventListener('online', () => { flushQueue(); pullFromSheets(true); });
   }, 120);
 
@@ -4435,6 +4437,140 @@ window.addEventListener('storage', (e) => {
   rtApplyRemote(map[e.key] || ['records', 'open']);
 });
 
+/* ---------- Built-in cloud sync (kvdb.io) — works out of the box, no Google account needed ---------- */
+function isKvdbUrl(u) { return /^kvdb:[A-Za-z0-9_-]+$/.test(String(u || '').trim()); }
+function kvdbBase(u) { return 'https://kvdb.io/' + String(u || '').trim().slice(5); }
+function stableStringify(v) {
+  if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']';
+  if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}';
+  return JSON.stringify(v);
+}
+async function kvdbGetState() {
+  const res = await fetch(`${kvdbBase(cfg.url)}/state`, { cache: 'no-store' });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error('kvdb_get_' + res.status);
+  const txt = (await res.text()).trim();
+  if (!txt) return null;
+  try { return JSON.parse(txt); } catch { return null; }
+}
+async function kvdbPutState(state) {
+  const res = await fetch(`${kvdbBase(cfg.url)}/state`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(state),
+  });
+  if (!res.ok) throw new Error('kvdb_put_' + res.status);
+}
+function buildLocalCloudState() {
+  const recs = (getRecords() || []).map((r) => ({ ...r }));
+  const students = {};
+  try {
+    const custom = getCustomStudents() || {};
+    for (const [code, st] of Object.entries(custom)) students[String(code)] = st;
+  } catch { /* ignore */ }
+  return {
+    version: 1,
+    rev: 0,
+    records: recs.slice(-1000),
+    students,
+    open: {},
+    settings: {
+      beds: cfg.beds,
+      symptoms: cfg.symptoms,
+      meds: cfg.meds,
+      studentUser: cfg.studentUser,
+      studentPass: cfg.studentPass,
+      accounts: getAccounts(),
+      updatedAt: Number(cfg.settingsUpdatedAt || 0),
+    },
+    touchedAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+}
+function kvdbApplyBatch(state, q) {
+  const recs = Array.isArray(state.records) ? state.records : [];
+  const students = (state.students && typeof state.students === 'object') ? state.students : {};
+  for (const it of q) {
+    const a = it.action || 'add';
+    if (a === 'checkout') {
+      const r = recs.find((x) => x.id === it.id);
+      if (r) {
+        r.timeOut = it.timeOut || '';
+        r.duration = it.duration ?? '';
+        if (it.exitStatus) r.exitStatus = it.exitStatus;
+        if (it.note) r.note = r.note ? `${r.note} | ${it.note}` : it.note;
+      }
+    } else if (a === 'update') {
+      const idx = recs.findIndex((x) => x.id === it.id);
+      const rec = { ...it };
+      delete rec.action;
+      if (idx >= 0) recs[idx] = rec; else if (rec.id) recs.push(rec);
+    } else if (a === 'delete') {
+      const idx = recs.findIndex((x) => x.id === it.id);
+      if (idx >= 0) recs.splice(idx, 1);
+    } else if (a === 'upsertStudent') {
+      if (it.code) {
+        const st = { ...it };
+        delete st.action;
+        students[String(it.code)] = { ...(students[String(it.code)] || {}), ...st, custom: true, updatedAt: Date.now() };
+      }
+    } else if (a === 'deleteStudent') {
+      delete students[String(it.code)];
+    } else if (a === 'saveSettings') {
+      state.settings = {
+        beds: it.beds, symptoms: it.symptoms, meds: it.meds,
+        studentUser: it.studentUser, studentPass: it.studentPass,
+        accounts: it.accounts, updatedAt: it.updatedAt || Date.now(),
+      };
+    } else {
+      // 'add' / 'addLog' / anything else = new log record
+      if (it.id && !recs.some((x) => x.id === it.id)) {
+        const rec = { ...it };
+        delete rec.action;
+        recs.push(rec);
+      }
+    }
+  }
+  state.records = recs.slice(-1000);
+  state.students = students;
+  state.version = Number(state.version || 0) + 1;
+  state.rev = Number(state.rev || 0) + 1;
+  state.updatedAt = Date.now();
+  state.touchedAt = Date.now();
+  return state;
+}
+async function kvdbFetchPayload() {
+  let state = await kvdbGetState();
+  const emptyRemote = !state || (!(state.records || []).length && !Object.keys(state.students || {}).length);
+  if (emptyRemote) {
+    // First real device: seed cloud with its local data so nothing is lost
+    const local = buildLocalCloudState();
+    if (state) {
+      local.version = Number(state.version || 0) + 1;
+      if (state.settings && Number(state.settings.updatedAt || 0) > Number(local.settings.updatedAt || 0)) local.settings = state.settings;
+    }
+    await kvdbPutState(local);
+    state = local;
+  } else if (Date.now() - Number(state.touchedAt || 0) > 12 * 60 * 60 * 1000) {
+    // Keep the key alive (kvdb expires idle keys after ~30 days)
+    state.touchedAt = Date.now();
+    kvdbPutState(state).catch(() => {});
+  }
+  const days = 14;
+  const cutoffDate = new Date();
+  cutoffDate.setDate(cutoffDate.getDate() - (days - 1));
+  const cutoff = dateStr(cutoffDate);
+  const today = dateStr();
+  const recs = Array.isArray(state.records) ? state.records : [];
+  return {
+    ok: true,
+    rows: recs.filter((r) => r && r.id && String(r.date || '') >= cutoff),
+    open: recs.filter((r) => r && r.id && r.date === today && !r.timeOut),
+    students: Object.values(state.students || {}),
+    settings: state.settings || null,
+  };
+}
+
 function syncSettingsToSheets() {
   if (!cfg.url) return;
   cfg.settingsUpdatedAt = Date.now();
@@ -4463,7 +4599,7 @@ function setBadge(text, kind, icon = 'i-cloud') {
 
 function updateQueueInfo() {
   const n = LS.get('nr_queue', []).length;
-  if (!cfg.url) setBadge('ยังไม่เชื่อมชีต', 'bad', 'i-cloud-off');
+  if (!cfg.url) setBadge('ยังไม่เชื่อมคลาวด์', 'bad', 'i-cloud-off');
   else if (!navigator.onLine) setBadge(`ออฟไลน์ (${n})`, 'warn', 'i-cloud-off');
   else if (n) setBadge(`รอส่ง ${n}`, 'warn', 'i-refresh');
   else setBadge('ซิงก์แล้ว', 'ok', 'i-cloud');
@@ -4477,13 +4613,20 @@ async function flushQueue() {
   flushing = true;
   setBadge(`กำลังส่ง ${q.length}…`, 'warn', 'i-refresh');
   try {
-    const res = await fetch(cfg.url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ batch: q }),
-    });
-    const j = await res.json();
-    if (!j.ok) throw new Error(j.error || 'sync_error');
+    if (isKvdbUrl(cfg.url)) {
+      let st = await kvdbGetState();
+      if (!st) st = buildLocalCloudState();
+      kvdbApplyBatch(st, q);
+      await kvdbPutState(st);
+    } else {
+      const res = await fetch(cfg.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ batch: q }),
+      });
+      const j = await res.json();
+      if (!j.ok) throw new Error(j.error || 'sync_error');
+    }
     const sent = new Set(q.map((x) => `${x.id || x.code}:${x.action}`));
     LS.set('nr_queue', LS.get('nr_queue', []).filter((x) => !sent.has(`${x.id || x.code}:${x.action}`)));
   } catch (e) {
@@ -4520,22 +4663,27 @@ async function pullFromSheets(silent = false) {
   window.__rtPulling = true;
   try {
     const days = 14;
-    const sep = cfg.url.includes('?') ? '&' : '?';
-    let payload = await fetch(`${cfg.url}${sep}action=sync&days=${days}`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
-    // Graceful fallback if connected to an older Apps Script v2 deployment
-    if (!payload?.ok || !Array.isArray(payload.rows)) {
-      const [openRes, histRes, stRes] = await Promise.all([
-        fetch(`${cfg.url}${sep}action=open`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
-        fetch(`${cfg.url}${sep}action=history&days=${days}`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
-        fetch(`${cfg.url}${sep}action=students`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
-      ]);
-      payload = {
-        ok: Boolean(openRes?.ok || histRes?.ok || stRes?.ok),
-        open: openRes?.ok ? openRes.open : null,
-        rows: histRes?.ok ? histRes.rows : null,
-        students: stRes?.ok ? stRes.students : null,
-        settings: null,
-      };
+    let payload = null;
+    if (isKvdbUrl(cfg.url)) {
+      payload = await kvdbFetchPayload();
+    } else {
+      const sep = cfg.url.includes('?') ? '&' : '?';
+      payload = await fetch(`${cfg.url}${sep}action=sync&days=${days}`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
+      // Graceful fallback if connected to an older Apps Script v2 deployment
+      if (!payload?.ok || !Array.isArray(payload.rows)) {
+        const [openRes, histRes, stRes] = await Promise.all([
+          fetch(`${cfg.url}${sep}action=open`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+          fetch(`${cfg.url}${sep}action=history&days=${days}`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+          fetch(`${cfg.url}${sep}action=students`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+        ]);
+        payload = {
+          ok: Boolean(openRes?.ok || histRes?.ok || stRes?.ok),
+          open: openRes?.ok ? openRes.open : null,
+          rows: histRes?.ok ? histRes.rows : null,
+          students: stRes?.ok ? stRes.students : null,
+          settings: null,
+        };
+      }
     }
 
     if (!payload?.ok) throw new Error('pull_failed');
@@ -4565,7 +4713,7 @@ async function pullFromSheets(silent = false) {
       const nextRecs = [...map.values()].sort((a, b) => (
         `${b.date || ''} ${b.timeIn || ''}`.localeCompare(`${a.date || ''} ${a.timeIn || ''}`)
       ));
-      saveRecords(nextRecs);
+      if (stableStringify(nextRecs) !== stableStringify(localRecs)) saveRecords(nextRecs);
     }
 
     // 2) Sync active "อยู่ในห้องพยาบาล" list (reflects check-ins, edits, check-outs & deletions from all devices!)
@@ -4594,7 +4742,7 @@ async function pullFromSheets(silent = false) {
           symptom: r.symptom || '',
         };
       }
-      setOpen(nextOpen);
+      if (stableStringify(nextOpen) !== stableStringify(prevOpen)) setOpen(nextOpen);
     }
 
     // 3) Sync custom students + newly learned 3-channel faces (mustache/hairstyle updates!) across devices
@@ -5421,7 +5569,7 @@ $('#btnSaveUrl').addEventListener('click', () => {
     flushQueue();
     pullFromSheets(false);
   }
-  toast(cfg.url ? 'บันทึก URL และเริ่มซิงก์ Google Sheets แล้ว' : 'ล้าง URL Google Sheets แล้ว', 'ok');
+  toast(cfg.url ? 'บันทึกการเชื่อมต่อและเริ่มซิงก์แล้ว' : 'ล้างการเชื่อมต่อแล้ว', 'ok');
 });
 
 $('#btnCopySyncLink').addEventListener('click', async () => {
@@ -5442,6 +5590,12 @@ $('#btnTest').addEventListener('click', async () => {
   if (!url) { m.className = 'msg'; m.textContent = 'กรุณาวาง URL ก่อนทดสอบ'; return; }
   m.className = 'msg ok'; m.textContent = 'กำลังทดสอบการเชื่อมต่อ…';
   try {
+    if (isKvdbUrl(url)) {
+      const st = await fetch(`${kvdbBase(url)}/state`, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+      m.className = 'msg ok';
+      m.textContent = st ? `เชื่อมต่อคลาวด์สำเร็จ (${Array.isArray(st.records) ? st.records.length : 0} รายการ)` : 'เชื่อมต่อคลาวด์สำเร็จ (ยังไม่มีข้อมูล)';
+      return;
+    }
     const j = await (await fetch(url)).json();
     if (!j.ok) throw new Error();
     m.className = 'msg ok';

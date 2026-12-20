@@ -2,7 +2,7 @@
 <html lang="th">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://script.google.com https://script.googleusercontent.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' blob: data: https://script.google.com https://script.googleusercontent.com https://fonts.googleapis.com https://fonts.gstatic.com; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'" >
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://script.google.com https://script.googleusercontent.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' blob: data: https://script.google.com https://script.googleusercontent.com https://kvdb.io https://fonts.googleapis.com https://fonts.gstatic.com; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'" >
 <meta name="referrer" content="strict-origin-when-cross-origin">
 
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
@@ -370,11 +370,11 @@ try {
           </div>
 
           <div class="admin-card">
-            <h3>เชื่อมต่อ Google Sheets (ซิงก์มือถือและคอมแบบเรียลไทม์)</h3>
-            <p class="muted sm">วาง URL ของ Apps Script แล้วบันทึก จากนั้นกดคัดลอกลิงก์เชื่อมเครื่องอื่น หรือเปิด QR Code ให้มือถือสแกน ข้อมูลจะซิงก์ตรงกันทุกเครื่องอัตโนมัติทุก 8 วินาที</p>
-            <label class="field"><span class="field-label">URL ของ Google Apps Script (ลงท้ายด้วย /exec)</span>
+            <h3>ซิงก์ข้อมูลระหว่างเครื่อง (คลาวด์อัตโนมัติ ไม่ต้องตั้งค่า)</h3>
+            <p class="muted sm">ระบบซิงก์ผ่านคลาวด์ให้อัตโนมัติแล้ว — มือถือ/คอมทุกเครื่องที่เปิดเว็บนี้จะเห็นข้อมูลตรงกันภายในไม่กี่วินาที ไม่ต้องล็อกอิน Google (จะใช้ Google Sheets แทนก็ได้ถ้าต้องการ)</p>
+            <label class="field"><span class="field-label">รหัสเชื่อมต่อคลาวด์ (kvdb:…) หรือ URL Google Apps Script (ถ้าใช้ชีต)</span>
               <span class="input-icon"><svg class="ic"><use href="#i-sheet"/></svg>
-                <input id="cfgUrl" type="url" placeholder="https://script.google.com/macros/s/…/exec"></span></label>
+                <input id="cfgUrl" type="text" placeholder="kvdb:… หรือ https://script.google.com/macros/s/…/exec"></span></label>
             <div class="row-btns">
               <button class="btn sm primary" type="button" id="btnSaveUrl">บันทึก URL</button>
               <button class="btn sm" type="button" id="btnTest">ทดสอบเชื่อมต่อ</button>
