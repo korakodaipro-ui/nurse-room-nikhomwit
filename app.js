@@ -278,6 +278,7 @@ function getRecords() {
 function saveRecords(recs) {
   recs.sort((a, b) => `${b.date} ${b.timeIn}`.localeCompare(`${a.date} ${a.timeIn}`));
   LS.set('nr_records_v2', recs.slice(0, 1000));
+  if (!window.__rtPulling) { try { rtBroadcast(['records', 'open']); } catch (_) {} }
 }
 
 /* ---------- Student DB (InsightFace 106-pt + Multi-Zone ArcFace 512-d) ---------- */
@@ -1076,25 +1077,42 @@ function applySessionRole(session) {
   }
 }
 
+const loginAttempts = [];
+function loginRateLimited() {
+  const now = Date.now();
+  while (loginAttempts.length && now - loginAttempts[0] > 5 * 60 * 1000) loginAttempts.shift();
+  return loginAttempts.length >= 5;
+}
 async function loginWithCredentials(username, password, remember, preValidatedSession = null) {
   if (loginInFlight) return;
   const msg = $('#lockMsg');
   const btn = $('#btnUnlock');
-  const session = preValidatedSession || authenticateCredentials(username, password);
-  if (!session) {
+  if (!preValidatedSession && loginRateLimited()) {
     clearBootSplash();
     msg.className = 'msg';
-    msg.textContent = 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง กรุณาลองอีกครั้ง';
+    msg.textContent = 'พยายามล็อกอินผิดหลายครั้ง รอ 5 นาทีแล้วลองใหม่อีกครั้ง';
+    return;
+  }
+  const session = preValidatedSession || authenticateCredentials(username, password);
+  if (!session) {
+    loginAttempts.push(Date.now());
+    const left = Math.max(0, 5 - loginAttempts.length);
+    clearBootSplash();
+    msg.className = 'msg';
+    msg.textContent = left > 0
+      ? `ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง (เหลืออีก ${left} ครั้งก่อนถูกระงับ 5 นาที)`
+      : 'พยายามล็อกอินผิดหลายครั้ง รอ 5 นาทีแล้วลองใหม่อีกครั้ง';
     $('#loginPass').select();
     return;
   }
+  loginAttempts.length = 0;
   loginInFlight = true;
   btn.disabled = true;
   try {
     // Open app & camera INSTANTLY without waiting for 5.1MB DB decrypt or AI model compile!
     applySessionRole(session);
     localStorage.removeItem('nr_pin');
-    if (remember) LS.set('nr_session', { username: session.username, role: session.role, id: session.id, name: session.name });
+    if (remember) LS.set('nr_session', { username: session.username, role: session.role, id: session.id, name: session.name, at: Date.now() });
     else localStorage.removeItem('nr_session');
     $('#lock').classList.add('hidden');
     $('#app').classList.remove('hidden');
@@ -1119,7 +1137,10 @@ $('#lockForm').addEventListener('submit', (e) => {
 });
 
 const savedSession = LS.get('nr_session', null);
-if (savedSession?.username && savedSession?.role) {
+const SESSION_MAX_AGE = 12 * 60 * 60 * 1000; // remembered session expires after 12 hours
+if (savedSession && Date.now() - Number(savedSession.at || 0) > SESSION_MAX_AGE) {
+  localStorage.removeItem('nr_session');
+} else if (savedSession?.username && savedSession?.role) {
   let validSaved = null;
   if (savedSession.role === 'student') {
     validSaved = { id: 'student-kiosk', username: cfg.studentUser || DEFAULT_STUDENT_USER, name: cfg.studentUser || DEFAULT_STUDENT_USER, role: 'student' };
@@ -1262,8 +1283,8 @@ async function startApp() {
     updateQueueInfo();
     pullFromSheets(true);
     flushQueue();
-    setInterval(() => { if (!document.hidden) flushQueue(); }, 10000);
-    setInterval(() => { if (!document.hidden) pullFromSheets(true); }, 8000);
+    setInterval(() => { if (!document.hidden) flushQueue(); }, 5000);
+    setInterval(() => { if (!document.hidden) pullFromSheets(true); }, 3000);
     window.addEventListener('online', () => { flushQueue(); pullFromSheets(true); });
   }, 120);
 
@@ -3302,7 +3323,7 @@ $('#btnSnapScan').addEventListener('click', async () => {
 
 /* ---------- Open (resting) state & beds ---------- */
 const getOpen = () => LS.get('nr_open', {});
-const setOpen = (o) => LS.set('nr_open', o);
+const setOpen = (o) => { LS.set('nr_open', o); if (!window.__rtPulling) { try { rtBroadcast(['open']); } catch (_) {} } };
 const openFor = (code) => Object.values(getOpen()).find((r) => r.code === code);
 
 function renderBedPicker() {
@@ -4379,8 +4400,40 @@ function enqueue(item) {
   q.push(item);
   LS.set('nr_queue', q);
   renderHistory();
+  try { rtBroadcast(['queue']); } catch (_) {}
   flushQueue();
 }
+
+/* ---------- Real-time cross-tab & cross-device push (BroadcastChannel + storage events) ---------- */
+const RT_CHANNEL = ('BroadcastChannel' in window) ? new BroadcastChannel('nurse_room_rt') : null;
+let rtLastApply = 0;
+function rtBroadcast(keys) {
+  try { if (RT_CHANNEL) RT_CHANNEL.postMessage({ keys, ts: Date.now() }); } catch (_) {}
+}
+function rtApplyRemote(keys) {
+  const now = Date.now();
+  if (now - rtLastApply < 250) return;
+  rtLastApply = now;
+  try {
+    if (keys.includes('records')) renderHistory();
+    if (keys.includes('open')) renderRest();
+    if (keys.includes('queue')) updateQueueInfo();
+    if (keys.includes('cfg')) { renderDynamicChips(); updateStaffChip(); }
+    // Cross-device: pull from Sheets right away so other phones/desktops see it within ~1s
+    if (cfg.url) pullFromSheets(true);
+  } catch (e) { console.warn('rtApplyRemote', e); }
+}
+if (RT_CHANNEL) {
+  RT_CHANNEL.onmessage = (ev) => {
+    const keys = Array.isArray(ev.data?.keys) ? ev.data.keys : ['records', 'open'];
+    rtApplyRemote(keys);
+  };
+}
+window.addEventListener('storage', (e) => {
+  if (!e.key || !e.key.startsWith('nr_') || e.key === 'nr_session') return;
+  const map = { nr_records_v2: ['records'], nr_open: ['open'], nr_queue: ['queue'], nr_cfg: ['cfg'], nr_accounts: ['cfg'], nr_custom_students: ['cfg'] };
+  rtApplyRemote(map[e.key] || ['records', 'open']);
+});
 
 function syncSettingsToSheets() {
   if (!cfg.url) return;
@@ -4464,6 +4517,7 @@ function mergeVecArrays(localArr, remoteArr, maxLen = 6) {
 async function pullFromSheets(silent = false) {
   if (pulling || !cfg.url || !navigator.onLine) return;
   pulling = true;
+  window.__rtPulling = true;
   try {
     const days = 14;
     const sep = cfg.url.includes('?') ? '&' : '?';
@@ -4602,6 +4656,7 @@ async function pullFromSheets(silent = false) {
     if (!silent) toast('ดึงข้อมูลจาก Google Sheets ไม่สำเร็จ', 'bad');
   } finally {
     pulling = false;
+    window.__rtPulling = false;
   }
 }
 
