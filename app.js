@@ -4942,13 +4942,16 @@ function studentGrade(room) {
   return m ? m[1] : 'อื่นๆ';
 }
 
+let adminRoomFilter = 'all';
+let adminStudentLimit = 100;
+
 function renderAdminGradeFilters() {
   const counts = new Map();
   for (const s of students) {
     const g = studentGrade(s.room);
     counts.set(g, (counts.get(g) || 0) + 1);
   }
-  const grades = [...counts.keys()].sort((a, b) => a.localeCompare(b, 'th'));
+  const grades = [...counts.keys()].sort((a, b) => a.localeCompare(b, 'th', { numeric: true }));
   if (adminGradeFilter !== 'all' && !counts.has(adminGradeFilter)) adminGradeFilter = 'all';
   const box = $('#adminGradeFilters');
   box.innerHTML = [
@@ -4957,8 +4960,37 @@ function renderAdminGradeFilters() {
   ].join('');
   $$('[data-gf]', box).forEach((b) => b.addEventListener('click', () => {
     adminGradeFilter = b.dataset.gf;
+    adminRoomFilter = 'all';
+    adminStudentLimit = 100;
     renderAdminStudents();
   }));
+
+  const rbox = $('#adminRoomFilters');
+  if (rbox) {
+    if (adminGradeFilter === 'all') {
+      rbox.hidden = true;
+      rbox.innerHTML = '';
+      adminRoomFilter = 'all';
+    } else {
+      const rCounts = new Map();
+      for (const s of students) {
+        if (studentGrade(s.room) !== adminGradeFilter) continue;
+        rCounts.set(s.room, (rCounts.get(s.room) || 0) + 1);
+      }
+      const rooms = [...rCounts.keys()].sort((a, b) => a.localeCompare(b, 'th', { numeric: true }));
+      if (adminRoomFilter !== 'all' && !rCounts.has(adminRoomFilter)) adminRoomFilter = 'all';
+      rbox.hidden = rooms.length <= 1;
+      rbox.innerHTML = [
+        `<button type="button" class="${adminRoomFilter === 'all' ? 'active' : ''}" data-rf="all">ทุกห้อง (${counts.get(adminGradeFilter)})</button>`,
+        ...rooms.map((rm) => `<button type="button" class="${adminRoomFilter === rm ? 'active' : ''}" data-rf="${esc(rm)}">${esc(rm)} (${rCounts.get(rm)})</button>`),
+      ].join('');
+      $$('[data-rf]', rbox).forEach((b) => b.addEventListener('click', () => {
+        adminRoomFilter = b.dataset.rf;
+        adminStudentLimit = 100;
+        renderAdminStudents();
+      }));
+    }
+  }
 }
 
 function renderAdminStudents() {
@@ -4966,6 +4998,7 @@ function renderAdminStudents() {
   const q = $('#adminStudentSearch').value.trim().toLowerCase();
   const filtered = students.filter((s) => {
     if (adminGradeFilter !== 'all' && studentGrade(s.room) !== adminGradeFilter) return false;
+    if (adminRoomFilter !== 'all' && s.room !== adminRoomFilter) return false;
     if (adminStudentFilter === 'custom' && !s.custom) return false;
     if (adminStudentFilter === 'noface' && s.d.length > 0) return false;
     if (adminStudentFilter === 'allergy' && !s.allergy && !s.chronic) return false;
@@ -4975,16 +5008,17 @@ function renderAdminStudents() {
 
   const withFace = students.filter((s) => s.d.length > 0).length;
   const customCount = Object.values(getCustomStudents()).filter((x) => !x._deleted).length;
-  $('#adminStudentSummary').textContent = `ทั้งหมด ${students.length} คน · มีข้อมูลใบหน้า ${withFace} คน · เพิ่ม/แก้ไขเอง ${customCount} คน (แสดง ${Math.min(filtered.length, 60)} จาก ${filtered.length} คน)`;
+  const showCount = Math.min(filtered.length, adminStudentLimit);
+  $('#adminStudentSummary').textContent = `ทั้งหมด ${students.length} คน · มีข้อมูลใบหน้า ${withFace} คน · เพิ่ม/แก้ไขเอง ${customCount} คน (แสดง ${showCount} จาก ${filtered.length} คน)`;
 
   const box = $('#adminStudentList');
-  const slice = filtered.slice(0, 60);
+  const slice = filtered.slice(0, adminStudentLimit);
   if (!slice.length) {
     box.innerHTML = '<div class="empty"><svg class="ic"><use href="#i-users"/></svg><span>ไม่พบรายชื่อนักเรียน</span></div>';
     return;
   }
 
-  box.innerHTML = slice.map((s) => {
+  let html = slice.map((s) => {
     const faceTag = s.d.length
       ? `<span class="tag ok">${s.d.length} มุมใบหน้า</span>`
       : '<span class="tag bad">ยังไม่มีใบหน้า</span>';
@@ -5003,15 +5037,34 @@ function renderAdminStudents() {
       </div>`;
   }).join('');
 
+  if (filtered.length > adminStudentLimit) {
+    const remain = filtered.length - adminStudentLimit;
+    html += `
+      <div class="row-actions" style="justify-content:center;padding:10px 0 4px">
+        <button type="button" class="btn sm" id="btnMoreStudents">แสดงเพิ่มอีก ${Math.min(100, remain)} คน</button>
+        <button type="button" class="btn sm" id="btnAllStudents">แสดงทั้งหมด (${filtered.length} คน)</button>
+      </div>`;
+  }
+  box.innerHTML = html;
+
   $$('[data-edit-st]', box).forEach((b) => {
     b.addEventListener('click', () => openStudentModal(b.dataset.editSt));
   });
+  $('#btnMoreStudents')?.addEventListener('click', () => {
+    adminStudentLimit += 100;
+    renderAdminStudents();
+  });
+  $('#btnAllStudents')?.addEventListener('click', () => {
+    adminStudentLimit = filtered.length;
+    renderAdminStudents();
+  });
 }
 
-$('#adminStudentSearch').addEventListener('input', renderAdminStudents);
+$('#adminStudentSearch').addEventListener('input', () => { adminStudentLimit = 100; renderAdminStudents(); });
 $$('#adminStudentFilters button').forEach((b) => {
   b.addEventListener('click', () => {
     adminStudentFilter = b.dataset.sf;
+    adminStudentLimit = 100;
     $$('#adminStudentFilters button').forEach((x) => x.classList.toggle('active', x === b));
     renderAdminStudents();
   });
