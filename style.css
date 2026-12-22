@@ -282,6 +282,7 @@ html.boot-session .boot-splash { display: flex; }
 .tag.warn { background: var(--warn-soft); color: hsl(30 80% 30%); }
 .tag.bad { background: var(--bad-soft); color: var(--bad); }
 .tag.pri { background: var(--pri-soft); color: var(--pri-ink); }
+.tag.seq { background: hsl(215 90% 93%); color: hsl(218 75% 32%); font-variant-numeric: tabular-nums; }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
 
 /* ===== History, filters & analytics ===== */
@@ -378,7 +379,7 @@ legend { font-size: 13px; font-weight: 600; color: var(--ink-2); padding: 0; mar
 .reveal { display: none; }
 .reveal.show { display: block; animation: rise .24s var(--ease); }
 
-.types { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.types { display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 8px; }
 .type { display: flex; }
 .type input, .ref input, .bed-opt input { position: absolute; opacity: 0; pointer-events: none; }
 .type span { flex: 1; display: grid; justify-items: center; gap: 6px; padding: 11px 4px 10px; border: 1.5px solid var(--line); border-radius: var(--r); background: var(--surface); font-size: 13px; font-weight: 600; text-align: center; line-height: 1.2; transition: border-color .15s, background .15s, color .15s, transform .1s; color: var(--ink-2); min-height: 74px; align-content: center; }

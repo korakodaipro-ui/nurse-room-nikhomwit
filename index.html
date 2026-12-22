@@ -212,6 +212,7 @@ try {
             <button type="button" data-filter="resting">อยู่ในห้อง</button>
             <button type="button" data-filter="done">ออกแล้ว</button>
             <button type="button" data-filter="med">รับยา</button>
+            <button type="button" data-filter="supply">เวชภัณฑ์</button>
             <button type="button" data-filter="ref">ส่งต่อ/แจ้ง</button>
           </div>
         </div>
@@ -310,6 +311,15 @@ try {
             <div id="adminMeds" class="tag-editor"></div>
             <form id="addMedForm" class="inline-row">
               <input id="newMed" class="input" placeholder="เพิ่มชื่อยา เช่น แอร์เอ็กซ์">
+              <button class="btn sm primary" type="submit"><svg class="ic"><use href="#i-plus"/></svg>เพิ่ม</button>
+            </form>
+          </div>
+
+          <div class="admin-card">
+            <h3>รายการเวชภัณฑ์ที่ใช้บ่อย</h3>
+            <div id="adminSupplies" class="tag-editor"></div>
+            <form id="addSupplyForm" class="inline-row">
+              <input id="newSupply" class="input" placeholder="เพิ่มเวชภัณฑ์ เช่น แมสก์, พลาสเตอร์">
               <button class="btn sm primary" type="submit"><svg class="ic"><use href="#i-plus"/></svg>เพิ่ม</button>
             </form>
           </div>
@@ -484,6 +494,7 @@ try {
               <div class="types">
                 <label class="type"><input type="checkbox" name="type" value="นอนพัก"><span><svg><use href="#i-bed"/></svg>นอนพัก</span></label>
                 <label class="type"><input type="checkbox" name="type" value="รับยา"><span><svg><use href="#i-pill"/></svg>รับยา</span></label>
+                <label class="type"><input type="checkbox" name="type" value="เบิกเวชภัณฑ์"><span><svg><use href="#i-bandage"/></svg>เวชภัณฑ์</span></label>
                 <label class="type"><input type="checkbox" name="type" value="ทำแผล"><span><svg><use href="#i-bandage"/></svg>ทำแผล</span></label>
                 <label class="type"><input type="checkbox" name="type" value="วัดไข้/ความดัน"><span><svg><use href="#i-thermo"/></svg>วัดไข้ · BP</span></label>
               </div>
@@ -504,6 +515,12 @@ try {
               <legend>ยาที่ได้รับ</legend>
               <div class="chips" id="medChips" data-target="medicine"></div>
               <input id="medicine" class="input" autocomplete="off" placeholder="ชื่อยา และจำนวน เช่น 2 เม็ด">
+            </fieldset>
+
+            <fieldset id="supplyBox" class="reveal">
+              <legend>เวชภัณฑ์ที่ได้รับ</legend>
+              <div class="chips" id="supplyChips" data-target="supplies"></div>
+              <input id="supplies" class="input" autocomplete="off" placeholder="ชื่อเวชภัณฑ์ และจำนวน เช่น แมสก์ 1 ชิ้น">
             </fieldset>
 
             <fieldset id="vitalBox" class="reveal">
