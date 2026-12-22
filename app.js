@@ -467,7 +467,7 @@ function rebuildStudentIndex(cachedCohort = null) {
   }
 
   students = [...merged.values()].sort((a, b) => {
-    const rc = a.room.localeCompare(b.room, 'th');
+    const rc = a.room.localeCompare(b.room, 'th', { numeric: true });
     if (rc !== 0) return rc;
     return (Number(a.no) || 999) - (Number(b.no) || 999) || a.code.localeCompare(b.code);
   });
@@ -3208,7 +3208,7 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
     } else {
       $('#camHint').textContent = (forceInstant || isPhoto)
         ? 'ไม่ตรงกับนักเรียนในระบบ — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" หรือเพิ่มนักเรียนในแอดมิน'
-        : 'ไม่พบรายชื่อที่ตรงกัน (ฐานข้อมูลปัจจุบันมี ม.6 · ใช้ช่องค้นหาด้านล่างได้)';
+        : 'ไม่พบรายชื่อที่ตรงกัน (ฐานข้อมูลปัจจุบันมี ม.1 และ ม.6 · ใช้ช่องค้นหาด้านล่างได้)';
     }
   }
   return 'unknown';
