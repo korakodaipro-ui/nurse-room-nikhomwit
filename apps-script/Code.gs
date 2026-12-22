@@ -25,7 +25,7 @@ var LOG_HEADERS = [
   'เลขประจำตัว', 'ชื่อ-สกุล', 'ชั้น', 'ประเภท', 'อาการ/สาเหตุ',
   'ยาที่ได้รับ', 'อุณหภูมิ (°C)', 'ความดัน (mmHg)', 'การส่งต่อ/แจ้ง',
   'หมายเหตุ', 'วิธีระบุตัวตน', 'ความมั่นใจ (%)', 'ผู้บันทึก',
-  'เตียง', 'สถานะตอนออก', 'ครูที่ปรึกษา'
+  'เตียง', 'สถานะตอนออก', 'ครูที่ปรึกษา', 'เวชภัณฑ์ที่ได้รับ', 'ลำดับของวัน'
 ];
 
 var STUDENT_HEADERS = [
@@ -94,7 +94,7 @@ function doGet(e) {
     var days = Number(p.days || 14);
     return json_({
       ok: true,
-      version: 3,
+      version: 4,
       ts: Date.now(),
       open: listOpen_(),
       rows: listHistory_(days, ''),
@@ -102,12 +102,12 @@ function doGet(e) {
       settings: getSettings_()
     });
   }
-  if (action === 'open') return json_({ ok: true, open: listOpen_() });
-  if (action === 'today') return json_({ ok: true, rows: listHistory_(1, '') });
-  if (action === 'history') return json_({ ok: true, rows: listHistory_(Number(p.days || 14), p.date || '') });
-  if (action === 'students') return json_({ ok: true, students: listStudents_() });
-  if (action === 'settings') return json_({ ok: true, settings: getSettings_() });
-  return json_({ ok: true, version: 3, sheet: SpreadsheetApp.getActiveSpreadsheet().getName() });
+  if (action === 'open') return json_({ ok: true, version: 4, open: listOpen_() });
+  if (action === 'today') return json_({ ok: true, version: 4, rows: listHistory_(1, '') });
+  if (action === 'history') return json_({ ok: true, version: 4, rows: listHistory_(Number(p.days || 14), p.date || '') });
+  if (action === 'students') return json_({ ok: true, version: 4, students: listStudents_() });
+  if (action === 'settings') return json_({ ok: true, version: 4, settings: getSettings_() });
+  return json_({ ok: true, version: 4, sheet: SpreadsheetApp.getActiveSpreadsheet().getName() });
 }
 
 function doPost(e) {
@@ -126,7 +126,7 @@ function doPost(e) {
       else if (it.action === 'saveSettings') results.push(saveSettings_(it));
       else results.push(addLog_(it));
     });
-    return json_({ ok: true, version: 3, results: results });
+    return json_({ ok: true, version: 4, results: results });
   } catch (err) {
     return json_({ ok: false, error: String(err) });
   } finally {
@@ -150,7 +150,8 @@ function rowFromLog_(r) {
     r.code, r.name, r.room, r.type, r.symptom || '',
     r.medicine || '', r.temp || '', r.bp || '', r.referral || '',
     r.note || '', r.method || '', r.confidence || '', r.staff || '',
-    r.bed || '', r.exitStatus || '', r.advisor || ''
+    r.bed || '', r.exitStatus || '', r.advisor || '',
+    r.supplies || '', r.seq || ''
   ];
 }
 
@@ -202,7 +203,8 @@ function listOpen_() {
   }).map(function (v) {
     return {
       id: v[0], date: v[1], timeIn: v[2], code: v[5], name: v[6],
-      room: v[7], type: v[8], symptom: v[9], medicine: v[10] || '', bed: v[18] || '', advisor: v[20] || ''
+      room: v[7], type: v[8], symptom: v[9], medicine: v[10] || '',
+      bed: v[18] || '', advisor: v[20] || '', supplies: v[21] || '', seq: v[22] || ''
     };
   });
 }
@@ -228,7 +230,8 @@ function listHistory_(days, exactDate) {
       code: v[5], name: v[6], room: v[7], type: v[8], symptom: v[9],
       medicine: v[10], temp: v[11], bp: v[12], referral: v[13], note: v[14],
       method: v[15], confidence: v[16], staff: v[17],
-      bed: v[18] || '', exitStatus: v[19] || '', advisor: v[20] || ''
+      bed: v[18] || '', exitStatus: v[19] || '', advisor: v[20] || '',
+      supplies: v[21] || '', seq: v[22] || ''
     };
   });
 }
@@ -289,6 +292,7 @@ function saveSettings_(payload) {
     beds: payload.beds,
     symptoms: payload.symptoms,
     meds: payload.meds,
+    supplies: payload.supplies,
     studentUser: payload.studentUser,
     studentPass: payload.studentPass,
     accounts: payload.accounts,

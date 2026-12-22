@@ -377,7 +377,8 @@ textarea.input { min-height: 140px; resize: vertical; font-family: inherit; line
 fieldset { border: 0; padding: 0; margin: 15px 0 0; min-width: 0; }
 legend { font-size: 13px; font-weight: 600; color: var(--ink-2); padding: 0; margin-bottom: 8px; }
 .reveal { display: none; }
-.reveal.show { display: block; animation: rise .24s var(--ease); }
+.reveal.show { display: block; animation: rise .2s var(--ease); background: var(--surface-2); border: 1.5px solid var(--line); border-radius: var(--r); padding: 11px 12px 12px; }
+.reveal.show legend { margin-bottom: 8px; color: var(--pri-ink); }
 
 .types { display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 8px; }
 .type { display: flex; }

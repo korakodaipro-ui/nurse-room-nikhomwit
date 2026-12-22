@@ -1,12 +1,12 @@
-const APP_CACHE = 'nurse-room-v36';
+const APP_CACHE = 'nurse-room-v37';
 const MODEL_CACHE = 'nurse-models-v1';
 
 // Keep PRECACHE ultra-small (<1 MB) so updates install instantly without choking mobile 4G
 const PRECACHE = [
   './',
   './index.html',
-  './style.css',
-  './app.js',
+  './style.css?v=37',
+  './app.js?v=37',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
@@ -58,8 +58,7 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // Encrypted student DB (5.1 MB): Cache-First Stale-While-Revalidate in persistent MODEL_CACHE
-  // Instant <5ms load on returning phones + silent background refresh when DB updates!
+  // Encrypted student DB: Cache-First Stale-While-Revalidate in persistent MODEL_CACHE
   if (url.pathname.includes('/data/students.enc.json')) {
     e.respondWith(
       caches.open(MODEL_CACHE).then(async (cache) => {
@@ -74,7 +73,7 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // App shell (index.html, style.css, app.js): fast network-first with 1.5s slow-4G timeout fallback to cache
+  // App shell (index.html, versioned style.css?v=37, app.js?v=37): network-first with 4s fallback to exact cache match
   e.respondWith(
     caches.open(APP_CACHE).then(async (cache) => {
       const cached = await cache.match(request);
@@ -86,7 +85,7 @@ self.addEventListener('fetch', (e) => {
       try {
         return await Promise.race([
           netFetch,
-          new Promise((resolve) => setTimeout(() => resolve(cached), 1500)),
+          new Promise((resolve) => setTimeout(() => resolve(cached), 4000)),
         ]);
       } catch {
         return cached;

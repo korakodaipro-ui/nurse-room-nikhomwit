@@ -166,10 +166,11 @@ function roleLabel(role) {
   return 'ครูเวร / เจ้าหน้าที่';
 }
 
-const DEFAULT_SYNC_URL = 'kvdb:Vh4akTy2RAgezZxg8ckgq';
+const LOCKED_SYNC_URL = 'https://script.google.com/macros/s/AKfycbzEpFnggEu7zMWWPIPipsYwvoyqmma8klb6r1xL2SdQ_1hyxvEMz9mGcrLpL6f1yWQRSg/exec';
+const DEFAULT_SYNC_URL = LOCKED_SYNC_URL;
 const cfg = Object.assign(
   {
-    url: DEFAULT_SYNC_URL,
+    url: LOCKED_SYNC_URL,
     staff: '',
     studentUser: DEFAULT_STUDENT_USER,
     studentPass: DEFAULT_STUDENT_PASS,
@@ -187,15 +188,16 @@ const cfg = Object.assign(
   },
   LS.get('nr_cfg', {}),
 );
-if (!cfg.url && DEFAULT_SYNC_URL) cfg.url = DEFAULT_SYNC_URL;
-// Auto-link cross-device Google Sheets URL when opened via synced QR Code or share link (?sync=...)
+// Force-lock exclusively to the school's official Google Apps Script endpoint (migrates any old kvdb/custom URL)
+if (cfg.url !== LOCKED_SYNC_URL) {
+  cfg.url = LOCKED_SYNC_URL;
+  LS.set('nr_cfg', cfg);
+}
+// Clean any legacy ?sync= query param from address bar without overriding the locked URL
 (() => {
   try {
     const u = new URL(window.location.href);
-    const syncParam = (u.searchParams.get('sync') || '').trim();
-    if (syncParam && (/^kvdb:[A-Za-z0-9_-]+$/.test(syncParam) || /^https:\/\/script\.google\.com\/macros\/s\/.+\/exec(\?.*)?$/i.test(syncParam))) {
-      cfg.url = syncParam;
-      LS.set('nr_cfg', cfg);
+    if (u.searchParams.has('sync')) {
       u.searchParams.delete('sync');
       window.history.replaceState({}, '', u.pathname + u.search + u.hash);
     }
@@ -209,7 +211,7 @@ if (cfg.thr < 0.40 || cfg.thr > 0.60) cfg.thr = 0.50;
 if (!cfg.studentUser) cfg.studentUser = DEFAULT_STUDENT_USER;
 if (!cfg.studentPass) cfg.studentPass = DEFAULT_STUDENT_PASS;
 if (cfg.staff === 'ยุวอาสา รสร') { cfg.staff = 'ยุวอาสา ยรส'; LS.set('nr_cfg', cfg); }
-function saveCfg() { LS.set('nr_cfg', cfg); }
+function saveCfg() { cfg.url = LOCKED_SYNC_URL; LS.set('nr_cfg', cfg); }
 
 function getAccounts() {
   const list = LS.get('nr_accounts', null);
@@ -239,9 +241,56 @@ function getAccounts() {
 function setAccounts(list) { LS.set('nr_accounts', list); }
 
 /* ---------- Unified visit records store (+ legacy migration) ---------- */
+function normalizeTime(t) {
+  const s = String(t || '').trim();
+  if (!s) return '';
+  const m = s.match(/^(\d{1,2}):(\d{1,2})(?::\d{1,2})?$/);
+  if (!m) return s;
+  return `${m[1].padStart(2, '0')}:${m[2].padStart(2, '0')}`;
+}
+function unpackMedSupplies(rawMed, rawSup) {
+  let med = String(rawMed || '').trim();
+  let sup = String(rawSup || '').trim();
+  const both = med.match(/^(.*?)\s*\|\s*เวชภัณฑ์:\s*(.+)$/);
+  if (both) {
+    med = both[1].trim();
+    if (!sup) sup = both[2].trim();
+  } else {
+    const only = med.match(/^เวชภัณฑ์:\s*(.+)$/);
+    if (only) {
+      med = '';
+      if (!sup) sup = only[1].trim();
+    }
+  }
+  return { medicine: med, supplies: sup };
+}
+function packMedSupplies(rawMed, rawSup) {
+  const { medicine, supplies } = unpackMedSupplies(rawMed, rawSup);
+  if (medicine && supplies) return `${medicine} | เวชภัณฑ์: ${supplies}`;
+  if (supplies) return `เวชภัณฑ์: ${supplies}`;
+  return medicine;
+}
+function normalizeRecord(r) {
+  if (!r || typeof r !== 'object') return r;
+  const { medicine, supplies } = unpackMedSupplies(r.medicine, r.supplies);
+  return {
+    ...r,
+    date: String(r.date || '').trim(),
+    timeIn: normalizeTime(r.timeIn),
+    timeOut: normalizeTime(r.timeOut),
+    medicine,
+    supplies,
+  };
+}
+function recChronoKey(r) {
+  const t = normalizeTime(r?.timeIn);
+  const idTs = parseInt(String(r?.id || '').split('-')[0], 36);
+  const tsPart = Number.isFinite(idTs) && idTs > 1e11 ? String(idTs).padStart(15, '0') : '000000000000000';
+  return `${r?.date || ''} ${t} ${tsPart} ${r?.id || ''}`;
+}
 function getRecords() {
   let recs = LS.get('nr_records_v2', null);
-  if (Array.isArray(recs)) return recs;
+  if (Array.isArray(recs)) return recs.map(normalizeRecord);
   // Migrate legacy per-day keys if any exist
   recs = [];
   for (let i = 0; i < localStorage.length; i++) {
@@ -252,7 +301,7 @@ function getRecords() {
       for (const item of arr) {
         if (item.out || String(item.id).endsWith('-out')) continue;
         const r = item.raw || {};
-        recs.push({
+        recs.push(normalizeRecord({
           id: item.id,
           date: r.date || day,
           timeIn: r.timeIn || item.t || '',
@@ -275,28 +324,32 @@ function getRecords() {
           method: r.method || '',
           confidence: r.confidence ?? '',
           staff: r.staff || '',
-        });
+        }));
       }
     }
   }
-  recs.sort((a, b) => `${b.date} ${b.timeIn}`.localeCompare(`${a.date} ${a.timeIn}`));
+  recs.sort((a, b) => recChronoKey(b).localeCompare(recChronoKey(a)));
   LS.set('nr_records_v2', recs.slice(0, 1000));
   return recs;
 }
 function saveRecords(recs) {
-  recs.sort((a, b) => `${b.date} ${b.timeIn}`.localeCompare(`${a.date} ${a.timeIn}`));
-  LS.set('nr_records_v2', recs.slice(0, 1000));
+  const clean = recs.map(normalizeRecord);
+  clean.sort((a, b) => recChronoKey(b).localeCompare(recChronoKey(a)));
+  LS.set('nr_records_v2', clean.slice(0, 1000));
   if (!window.__rtPulling) { try { rtBroadcast(['records', 'open']); } catch (_) {} }
 }
-function recChronoKey(r) {
-  const idTs = parseInt(String(r?.id || '').split('-')[0], 36);
-  const tsPart = Number.isFinite(idTs) && idTs > 1e11 ? String(idTs).padStart(15, '0') : '';
-  return `${r?.date || ''} ${r?.timeIn || ''} ${tsPart} ${r?.id || ''}`;
-}
-function buildDailySeqMap(records = getRecords()) {
-  const byDay = new Map();
+function buildDailySeqMap(records = getRecords(), openMap = null) {
+  const byId = new Map();
   for (const r of records) {
-    if (!r?.id) continue;
+    if (r?.id) byId.set(r.id, r);
+  }
+  if (openMap && typeof openMap === 'object') {
+    for (const o of Object.values(openMap)) {
+      if (o?.id && !byId.has(o.id)) byId.set(o.id, o);
+    }
+  }
+  const byDay = new Map();
+  for (const r of byId.values()) {
     const d = r.date || '';
     if (!byDay.has(d)) byDay.set(d, []);
     byDay.get(d).push(r);
@@ -311,7 +364,14 @@ function buildDailySeqMap(records = getRecords()) {
 function getVisitSeq(recOrId, records = getRecords()) {
   const id = typeof recOrId === 'string' ? recOrId : recOrId?.id;
   if (!id) return null;
-  return buildDailySeqMap(records).get(id) || null;
+  return buildDailySeqMap(records, getOpen()).get(id) || null;
+}
+function getNextTodaySeq() {
+  const today = dateStr();
+  const seen = new Set();
+  for (const r of getRecords()) if (r?.id && r.date === today) seen.add(r.id);
+  for (const o of Object.values(getOpen())) if (o?.id && o.date === today) seen.add(o.id);
+  return seen.size + 1;
 }
 
 /* ---------- Student DB (InsightFace 106-pt + Multi-Zone ArcFace 512-d) ---------- */
@@ -1317,9 +1377,8 @@ async function startApp() {
     pullFromSheets(true);
     flushQueue();
     setInterval(() => { if (!document.hidden) flushQueue(); }, 5000);
-    const pollDelay = () => (isKvdbUrl(cfg.url) ? 10000 : 3000);
-    const pollLoop = () => { if (!document.hidden) pullFromSheets(true); setTimeout(pollLoop, pollDelay()); };
-    setTimeout(pollLoop, pollDelay());
+    const pollLoop = () => { if (!document.hidden) pullFromSheets(true); setTimeout(pollLoop, 5000); };
+    setTimeout(pollLoop, 5000);
     window.addEventListener('online', () => { flushQueue(); pullFromSheets(true); });
   }, 120);
 
@@ -3484,6 +3543,13 @@ function selectStudent(s, info) {
     if (editBtnSpan) editBtnSpan.textContent = isPending ? 'ลงอาการ / จ่ายยา / จัดเตียง' : 'แก้ไขอาการ / เพิ่มยาหรือเตียง';
   }
 
+  const nextSeq = getNextTodaySeq();
+  if ($('#nextSeqBadge')) $('#nextSeqBadge').textContent = `ลำดับที่ ${nextSeq} ของวันนี้`;
+  const kioskBtn = $('#btnStudentCheckin');
+  if (kioskBtn && !open) {
+    kioskBtn.innerHTML = `<svg class="ic"><use href="#i-check"/></svg>ยืนยันเข้าห้องพยาบาล (ลำดับที่ ${nextSeq} ของวันนี้)`;
+  }
+  if ($('#supplyChips') && !$('#supplyChips').children.length) renderDynamicChips();
   if (cameraReady) setCamStatus(`เลือก: ${s._short}`, 'live');
   resetForm();
   renderBedPicker();
@@ -3612,12 +3678,22 @@ function resetForm() {
   updateFormSections();
 }
 
-function updateFormSections() {
+function updateFormSections(ev) {
+  if ($('#supplyChips') && !$('#supplyChips').children.length) renderDynamicChips();
   const types = $$('input[name="type"]:checked').map((i) => i.value);
   $('#bedBox').classList.toggle('show', types.includes('นอนพัก'));
   $('#medBox').classList.toggle('show', types.includes('รับยา'));
   if ($('#supplyBox')) $('#supplyBox').classList.toggle('show', types.includes('เบิกเวชภัณฑ์') || types.includes('ทำแผล'));
   $('#vitalBox').classList.toggle('show', types.includes('วัดไข้/ความดัน'));
+  if (ev?.target?.checked) {
+    const val = ev.target.value;
+    const targetBox = val === 'นอนพัก' ? $('#bedBox')
+      : val === 'รับยา' ? $('#medBox')
+      : (val === 'เบิกเวชภัณฑ์' || val === 'ทำแผล') ? $('#supplyBox')
+      : val === 'วัดไข้/ความดัน' ? $('#vitalBox')
+      : null;
+    if (targetBox) requestAnimationFrame(() => targetBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+  }
 }
 $$('input[name="type"]').forEach((i) => i.addEventListener('change', updateFormSections));
 
@@ -3847,7 +3923,7 @@ $('#btnEditCurrentOpen').addEventListener('click', () => {
 /* ---------- Active in-room view & Bed monitor ---------- */
 function renderRest() {
   const openMap = getOpen();
-  const list = Object.values(openMap).sort((a, b) => a.startMs - b.startMs);
+  const list = Object.values(openMap).sort((a, b) => recChronoKey(a).localeCompare(recChronoKey(b)));
   $('#restCount').textContent = list.length;
   const tabBadge = $('#tabRestBadge');
   tabBadge.textContent = list.length;
@@ -3887,7 +3963,7 @@ function renderRest() {
   }
 
   const today = dateStr();
-  const seqMap = buildDailySeqMap();
+  const seqMap = buildDailySeqMap(getRecords(), openMap);
   box.innerHTML = list.map((r) => {
     const s = byCode.get(r.code);
     const m = mins(r.startMs);
@@ -3899,7 +3975,7 @@ function renderRest() {
     const typeTag = isPending
       ? '<span class="tag warn">รอลงอาการ/ยา</span>'
       : `<span class="tag">${esc(r.type)}</span>`;
-    const subParts = [r.room, `เข้า ${r.timeIn} น.`];
+    const subParts = [r.room, `เข้า ${normalizeTime(r.timeIn)} น.`];
     if (r.symptom) subParts.push(r.symptom);
     if (r.medicine) subParts.push(`ยา: ${r.medicine}`);
     if (r.supplies) subParts.push(`เวชภัณฑ์: ${r.supplies}`);
@@ -4161,7 +4237,7 @@ function openDetailModal(id, editMode = false) {
           <div class="types">
             <label class="type"><input type="checkbox" name="erType" value="นอนพัก" ${curTypes.has('นอนพัก') ? 'checked' : ''}><span><svg><use href="#i-bed"/></svg>นอนพัก</span></label>
             <label class="type"><input type="checkbox" name="erType" value="รับยา" ${curTypes.has('รับยา') ? 'checked' : ''}><span><svg><use href="#i-pill"/></svg>รับยา</span></label>
-            <label class="type"><input type="checkbox" name="erType" value="เบิกเวชภัณฑ์" ${curTypes.has('เบิกเวชภัณฑ์') ? 'checked' : ''}><span><svg><use href="#i-bandage"/></svg>เวชภัณฑ์</span></label>
+            <label class="type"><input type="checkbox" name="erType" value="เบิกเวชภัณฑ์" ${curTypes.has('เบิกเวชภัณฑ์') ? 'checked' : ''}><span><svg><use href="#i-kit"/></svg>เวชภัณฑ์</span></label>
             <label class="type"><input type="checkbox" name="erType" value="ทำแผล" ${curTypes.has('ทำแผล') ? 'checked' : ''}><span><svg><use href="#i-bandage"/></svg>ทำแผล</span></label>
             <label class="type"><input type="checkbox" name="erType" value="วัดไข้/ความดัน" ${curTypes.has('วัดไข้/ความดัน') ? 'checked' : ''}><span><svg><use href="#i-thermo"/></svg>วัดไข้ · BP</span></label>
           </div>
@@ -4172,12 +4248,6 @@ function openDetailModal(id, editMode = false) {
           <div class="bed-picker">${bedHtml.join('')}</div>
         </fieldset>
 
-        <fieldset>
-          <legend>อาการ / สาเหตุ</legend>
-          <div class="chips" id="erSymChips">${cfg.symptoms.map((x) => `<button type="button" class="${curSyms.has(x) ? 'on' : ''}">${esc(x)}</button>`).join('')}</div>
-          <input id="erSymptom" class="input" value="${esc(rec.symptom || '')}" placeholder="กดเลือกหรือพิมพ์อาการเพิ่มเติม">
-        </fieldset>
-
         <fieldset id="erMedBox" class="reveal ${curTypes.has('รับยา') || rec.medicine ? 'show' : ''}">
           <legend>ยาที่จ่ายให้</legend>
           <div class="chips" id="erMedChips">${cfg.meds.map((x) => `<button type="button" class="${curMeds.has(x) ? 'on' : ''}">${esc(x)}</button>`).join('')}</div>
@@ -4185,7 +4255,7 @@ function openDetailModal(id, editMode = false) {
         </fieldset>
 
         <fieldset id="erSupplyBox" class="reveal ${curTypes.has('เบิกเวชภัณฑ์') || curTypes.has('ทำแผล') || rec.supplies ? 'show' : ''}">
-          <legend>เวชภัณฑ์ที่ได้รับ</legend>
+          <legend>เวชภัณฑ์ที่ได้รับ (แมสก์ / พลาสเตอร์ / อื่นๆ)</legend>
           <div class="chips" id="erSupplyChips">${cfg.supplies.map((x) => `<button type="button" class="${curSups.has(x) ? 'on' : ''}">${esc(x)}</button>`).join('')}</div>
           <input id="erSupplies" class="input" value="${esc(rec.supplies || '')}" placeholder="ชื่อเวชภัณฑ์ และจำนวน เช่น แมสก์ 1 ชิ้น">
         </fieldset>
@@ -4198,6 +4268,12 @@ function openDetailModal(id, editMode = false) {
             <label class="field"><span class="field-label">ความดัน</span>
               <span class="bp"><input id="erBpSys" class="input" type="number" inputmode="numeric" value="${esc(bpS === '-' ? '' : bpS)}" placeholder="120"><b>/</b><input id="erBpDia" class="input" type="number" inputmode="numeric" value="${esc(bpD === '-' ? '' : bpD)}" placeholder="80"><i>mmHg</i></span></label>
           </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>อาการ / สาเหตุ</legend>
+          <div class="chips" id="erSymChips">${cfg.symptoms.map((x) => `<button type="button" class="${curSyms.has(x) ? 'on' : ''}">${esc(x)}</button>`).join('')}</div>
+          <input id="erSymptom" class="input" value="${esc(rec.symptom || '')}" placeholder="กดเลือกหรือพิมพ์อาการเพิ่มเติม">
         </fieldset>
 
         <fieldset>
@@ -4227,7 +4303,7 @@ function openDetailModal(id, editMode = false) {
         </div>
       </form>`;
 
-    const syncErSections = () => {
+    const syncErSections = (ev) => {
       const ts = $$('input[name="erType"]:checked', body).map((i) => i.value);
       $('#erBedBox').classList.toggle('show', ts.includes('นอนพัก'));
       $('#erMedBox').classList.toggle('show', ts.includes('รับยา') || Boolean($('#erMed').value.trim()));
@@ -4236,6 +4312,15 @@ function openDetailModal(id, editMode = false) {
       if (ts.includes('นอนพัก') && !$('input[name="erBed"]:checked', body)) {
         const firstFree = $('label.bed-opt:not(.occupied) input[name="erBed"]', body);
         if (firstFree) firstFree.checked = true;
+      }
+      if (ev?.target?.checked) {
+        const val = ev.target.value;
+        const tBox = val === 'นอนพัก' ? $('#erBedBox')
+          : val === 'รับยา' ? $('#erMedBox')
+          : (val === 'เบิกเวชภัณฑ์' || val === 'ทำแผล') ? $('#erSupplyBox')
+          : val === 'วัดไข้/ความดัน' ? $('#erVitalBox')
+          : null;
+        if (tBox) requestAnimationFrame(() => tBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
       }
     };
     $$('input[name="erType"]', body).forEach((i) => i.addEventListener('change', syncErSections));
@@ -4476,10 +4561,21 @@ $('#btnExportCsv').addEventListener('click', () => {
   toast('ดาวน์โหลดไฟล์ CSV เรียบร้อย', 'ok');
 });
 
-/* ---------- Google Sheets Real-Time Two-Way Sync (Mobile <-> Desktop) ---------- */
+/* ---------- Google Sheets Real-Time Two-Way Sync (Locked Exclusive Endpoint) ---------- */
+let localMutationSeq = 0;
+let remoteScriptVersion = 3;
+
+function stableStringify(v) {
+  if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']';
+  if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}';
+  return JSON.stringify(v);
+}
+
 function enqueue(item) {
+  localMutationSeq++;
   const q = LS.get('nr_queue', []);
-  q.push(item);
+  const qid = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  q.push({ ...item, _qid: qid });
   LS.set('nr_queue', q);
   renderHistory();
   try { rtBroadcast(['queue']); } catch (_) {}
@@ -4501,7 +4597,6 @@ function rtApplyRemote(keys) {
     if (keys.includes('open')) renderRest();
     if (keys.includes('queue')) updateQueueInfo();
     if (keys.includes('cfg')) { renderDynamicChips(); updateStaffChip(); }
-    // Cross-device: pull from Sheets right away so other phones/desktops see it within ~1s
     if (cfg.url) pullFromSheets(true);
   } catch (e) { console.warn('rtApplyRemote', e); }
 }
@@ -4516,141 +4611,6 @@ window.addEventListener('storage', (e) => {
   const map = { nr_records_v2: ['records'], nr_open: ['open'], nr_queue: ['queue'], nr_cfg: ['cfg'], nr_accounts: ['cfg'], nr_custom_students: ['cfg'] };
   rtApplyRemote(map[e.key] || ['records', 'open']);
 });
-
-/* ---------- Built-in cloud sync (kvdb.io) — works out of the box, no Google account needed ---------- */
-function isKvdbUrl(u) { return /^kvdb:[A-Za-z0-9_-]+$/.test(String(u || '').trim()); }
-function kvdbBase(u) { return 'https://kvdb.io/' + String(u || '').trim().slice(5); }
-function stableStringify(v) {
-  if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']';
-  if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}';
-  return JSON.stringify(v);
-}
-async function kvdbGetState() {
-  const res = await fetch(`${kvdbBase(cfg.url)}/state`, { cache: 'no-store' });
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error('kvdb_get_' + res.status);
-  const txt = (await res.text()).trim();
-  if (!txt) return null;
-  try { return JSON.parse(txt); } catch { return null; }
-}
-async function kvdbPutState(state) {
-  const res = await fetch(`${kvdbBase(cfg.url)}/state`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(state),
-  });
-  if (!res.ok) throw new Error('kvdb_put_' + res.status);
-}
-function buildLocalCloudState() {
-  const recs = (getRecords() || []).map((r) => ({ ...r }));
-  const students = {};
-  try {
-    const custom = getCustomStudents() || {};
-    for (const [code, st] of Object.entries(custom)) students[String(code)] = st;
-  } catch { /* ignore */ }
-  return {
-    version: 1,
-    rev: 0,
-    records: recs.slice(-1000),
-    students,
-    open: {},
-    settings: {
-      beds: cfg.beds,
-      symptoms: cfg.symptoms,
-      meds: cfg.meds,
-      supplies: cfg.supplies,
-      studentUser: cfg.studentUser,
-      studentPass: cfg.studentPass,
-      accounts: getAccounts(),
-      updatedAt: Number(cfg.settingsUpdatedAt || 0),
-    },
-    touchedAt: Date.now(),
-    updatedAt: Date.now(),
-  };
-}
-function kvdbApplyBatch(state, q) {
-  const recs = Array.isArray(state.records) ? state.records : [];
-  const students = (state.students && typeof state.students === 'object') ? state.students : {};
-  for (const it of q) {
-    const a = it.action || 'add';
-    if (a === 'checkout') {
-      const r = recs.find((x) => x.id === it.id);
-      if (r) {
-        r.timeOut = it.timeOut || '';
-        r.duration = it.duration ?? '';
-        if (it.exitStatus) r.exitStatus = it.exitStatus;
-        if (it.note) r.note = r.note ? `${r.note} | ${it.note}` : it.note;
-      }
-    } else if (a === 'update') {
-      const idx = recs.findIndex((x) => x.id === it.id);
-      const rec = { ...it };
-      delete rec.action;
-      if (idx >= 0) recs[idx] = rec; else if (rec.id) recs.push(rec);
-    } else if (a === 'delete') {
-      const idx = recs.findIndex((x) => x.id === it.id);
-      if (idx >= 0) recs.splice(idx, 1);
-    } else if (a === 'upsertStudent') {
-      if (it.code) {
-        const st = { ...it };
-        delete st.action;
-        students[String(it.code)] = { ...(students[String(it.code)] || {}), ...st, custom: true, updatedAt: Date.now() };
-      }
-    } else if (a === 'deleteStudent') {
-      delete students[String(it.code)];
-    } else if (a === 'saveSettings') {
-      state.settings = {
-        beds: it.beds, symptoms: it.symptoms, meds: it.meds, supplies: it.supplies,
-        studentUser: it.studentUser, studentPass: it.studentPass,
-        accounts: it.accounts, updatedAt: it.updatedAt || Date.now(),
-      };
-    } else {
-      // 'add' / 'addLog' / anything else = new log record
-      if (it.id && !recs.some((x) => x.id === it.id)) {
-        const rec = { ...it };
-        delete rec.action;
-        recs.push(rec);
-      }
-    }
-  }
-  state.records = recs.slice(-1000);
-  state.students = students;
-  state.version = Number(state.version || 0) + 1;
-  state.rev = Number(state.rev || 0) + 1;
-  state.updatedAt = Date.now();
-  state.touchedAt = Date.now();
-  return state;
-}
-async function kvdbFetchPayload() {
-  let state = await kvdbGetState();
-  const emptyRemote = !state || (!(state.records || []).length && !Object.keys(state.students || {}).length);
-  if (emptyRemote) {
-    // First real device: seed cloud with its local data so nothing is lost
-    const local = buildLocalCloudState();
-    if (state) {
-      local.version = Number(state.version || 0) + 1;
-      if (state.settings && Number(state.settings.updatedAt || 0) > Number(local.settings.updatedAt || 0)) local.settings = state.settings;
-    }
-    await kvdbPutState(local);
-    state = local;
-  } else if (Date.now() - Number(state.touchedAt || 0) > 12 * 60 * 60 * 1000) {
-    // Keep the key alive (kvdb expires idle keys after ~30 days)
-    state.touchedAt = Date.now();
-    kvdbPutState(state).catch(() => {});
-  }
-  const days = 14;
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - (days - 1));
-  const cutoff = dateStr(cutoffDate);
-  const today = dateStr();
-  const recs = Array.isArray(state.records) ? state.records : [];
-  return {
-    ok: true,
-    rows: recs.filter((r) => r && r.id && String(r.date || '') >= cutoff),
-    open: recs.filter((r) => r && r.id && r.date === today && !r.timeOut),
-    students: Object.values(state.students || {}),
-    settings: state.settings || null,
-  };
-}
 
 function syncSettingsToSheets() {
   if (!cfg.url) return;
@@ -4681,10 +4641,29 @@ function setBadge(text, kind, icon = 'i-cloud') {
 
 function updateQueueInfo() {
   const n = LS.get('nr_queue', []).length;
-  if (!cfg.url) setBadge('ยังไม่เชื่อมคลาวด์', 'bad', 'i-cloud-off');
+  if (!cfg.url) setBadge('ยังไม่เชื่อมชีต', 'bad', 'i-cloud-off');
   else if (!navigator.onLine) setBadge(`ออฟไลน์ (${n})`, 'warn', 'i-cloud-off');
   else if (n) setBadge(`รอส่ง ${n}`, 'warn', 'i-refresh');
-  else setBadge('ซิงก์แล้ว', 'ok', 'i-cloud');
+  else setBadge('ซิงก์ชีตแล้ว', 'ok', 'i-cloud');
+}
+
+function prepareOutgoingBatch(q) {
+  const seqMap = buildDailySeqMap(getRecords(), getOpen());
+  return q.map((raw) => {
+    const item = { ...raw };
+    delete item._qid;
+    const act = item.action || 'add';
+    if (act === 'add' || act === 'update') {
+      const { medicine, supplies } = unpackMedSupplies(item.medicine, item.supplies);
+      item.timeIn = normalizeTime(item.timeIn);
+      item.timeOut = normalizeTime(item.timeOut);
+      item.supplies = supplies;
+      item.seq = item.seq || seqMap.get(item.id) || '';
+      // On Apps Script v3 (21 columns, no dedicated supplies column yet), encode supplies cleanly into medicine so zero data is ever lost
+      item.medicine = remoteScriptVersion >= 4 ? medicine : packMedSupplies(medicine, supplies);
+    }
+    return item;
+  });
 }
 
 async function flushQueue() {
@@ -4694,23 +4673,26 @@ async function flushQueue() {
   if (!q.length) return;
   flushing = true;
   setBadge(`กำลังส่ง ${q.length}…`, 'warn', 'i-refresh');
+  const snapshot = q.slice();
   try {
-    if (isKvdbUrl(cfg.url)) {
-      let st = await kvdbGetState();
-      if (!st) st = buildLocalCloudState();
-      kvdbApplyBatch(st, q);
-      await kvdbPutState(st);
-    } else {
-      const res = await fetch(cfg.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ batch: q }),
-      });
-      const j = await res.json();
-      if (!j.ok) throw new Error(j.error || 'sync_error');
-    }
-    const sent = new Set(q.map((x) => `${x.id || x.code}:${x.action}`));
-    LS.set('nr_queue', LS.get('nr_queue', []).filter((x) => !sent.has(`${x.id || x.code}:${x.action}`)));
+    const outBatch = prepareOutgoingBatch(snapshot);
+    const res = await fetch(LOCKED_SYNC_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ batch: outBatch }),
+    });
+    const j = await res.json();
+    if (!j.ok) throw new Error(j.error || 'sync_error');
+    if (j.version) remoteScriptVersion = Number(j.version);
+
+    // Remove ONLY the exact queue items that were in this snapshot (never drop newer edits queued while POST was in-flight!)
+    const sentQids = new Set(snapshot.map((x) => x._qid).filter(Boolean));
+    const legacySent = new Set(snapshot.filter((x) => !x._qid).map((x) => `${x.id || x.code}:${x.action}`));
+    const remaining = LS.get('nr_queue', []).filter((x) => {
+      if (x._qid) return !sentQids.has(x._qid);
+      return !legacySent.has(`${x.id || x.code}:${x.action}`);
+    });
+    LS.set('nr_queue', remaining);
   } catch (e) {
     console.warn('sync failed', e);
     setBadge('ส่งไม่สำเร็จ', 'bad', 'i-alert');
@@ -4721,8 +4703,11 @@ async function flushQueue() {
   flushing = false;
   updateQueueInfo();
   renderHistory();
-  // Pull back latest state from other devices right after pushing
-  setTimeout(() => pullFromSheets(true), 250);
+  if (LS.get('nr_queue', []).length) {
+    setTimeout(() => flushQueue(), 120);
+  } else {
+    setTimeout(() => pullFromSheets(true), 300);
+  }
 }
 
 function mergeVecArrays(localArr, remoteArr, maxLen = 6) {
@@ -4740,74 +4725,70 @@ function mergeVecArrays(localArr, remoteArr, maxLen = 6) {
 }
 
 async function pullFromSheets(silent = false) {
-  if (pulling || !cfg.url || !navigator.onLine) return;
+  if (pulling || flushing || !cfg.url || !navigator.onLine) return;
+  const startSeq = localMutationSeq;
   pulling = true;
   window.__rtPulling = true;
   try {
     const days = 14;
-    let payload = null;
-    if (isKvdbUrl(cfg.url)) {
-      payload = await kvdbFetchPayload();
-    } else {
-      const sep = cfg.url.includes('?') ? '&' : '?';
-      payload = await fetch(`${cfg.url}${sep}action=sync&days=${days}`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
-      // Graceful fallback if connected to an older Apps Script v2 deployment
-      if (!payload?.ok || !Array.isArray(payload.rows)) {
-        const [openRes, histRes, stRes] = await Promise.all([
-          fetch(`${cfg.url}${sep}action=open`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
-          fetch(`${cfg.url}${sep}action=history&days=${days}`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
-          fetch(`${cfg.url}${sep}action=students`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
-        ]);
-        payload = {
-          ok: Boolean(openRes?.ok || histRes?.ok || stRes?.ok),
-          open: openRes?.ok ? openRes.open : null,
-          rows: histRes?.ok ? histRes.rows : null,
-          students: stRes?.ok ? stRes.students : null,
-          settings: null,
-        };
-      }
+    const sep = LOCKED_SYNC_URL.includes('?') ? '&' : '?';
+    let payload = await fetch(`${LOCKED_SYNC_URL}${sep}action=sync&days=${days}`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
+    if (!payload?.ok || !Array.isArray(payload.rows)) {
+      const [openRes, histRes, stRes] = await Promise.all([
+        fetch(`${LOCKED_SYNC_URL}${sep}action=open`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+        fetch(`${LOCKED_SYNC_URL}${sep}action=history&days=${days}`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+        fetch(`${LOCKED_SYNC_URL}${sep}action=students`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+      ]);
+      payload = {
+        ok: Boolean(openRes?.ok || histRes?.ok || stRes?.ok),
+        version: openRes?.version || histRes?.version || 3,
+        open: openRes?.ok ? openRes.open : null,
+        rows: histRes?.ok ? histRes.rows : null,
+        students: stRes?.ok ? stRes.students : null,
+        settings: null,
+      };
     }
 
     if (!payload?.ok) throw new Error('pull_failed');
+    if (payload.version) remoteScriptVersion = Number(payload.version);
+
+    // Abort applying stale pull if a local save/edit occurred while fetch was in-flight!
+    if (flushing || localMutationSeq !== startSeq) return;
 
     const pendingQueue = LS.get('nr_queue', []);
     const pendingRecIds = new Set(pendingQueue.filter((x) => x.id && x.action !== 'saveSettings').map((x) => x.id));
     const pendingStudentCodes = new Set(pendingQueue.filter((x) => x.code && (x.action === 'upsertStudent' || x.action === 'deleteStudent')).map((x) => String(x.code)));
     const pendingSettings = pendingQueue.some((x) => x.action === 'saveSettings');
 
-    // 1) Sync full history (including edits to symptoms/medicine/bed, checkouts, and remote deletions!)
+    // 1) Sync full history (normalized timeIn/timeOut + lossless supplies unpack)
     if (Array.isArray(payload.rows)) {
       const cutoffDate = new Date();
       cutoffDate.setDate(cutoffDate.getDate() - (days - 1));
       const cutoff = dateStr(cutoffDate);
       const localRecs = getRecords();
       const map = new Map();
-      // Keep records older than the 14-day sync window OR locally pending upload
       for (const r of localRecs) {
         if (!r?.id) continue;
-        if (r.date < cutoff || pendingRecIds.has(r.id)) map.set(r.id, r);
+        if (r.date < cutoff || pendingRecIds.has(r.id)) map.set(r.id, normalizeRecord(r));
       }
-      // Authoritative merge from Google Sheets for all non-pending records in the 14-day window
-      for (const row of payload.rows) {
-        if (!row?.id || pendingRecIds.has(row.id)) continue;
-        map.set(row.id, row);
+      for (const rawRow of payload.rows) {
+        if (!rawRow?.id || pendingRecIds.has(rawRow.id)) continue;
+        map.set(rawRow.id, normalizeRecord(rawRow));
       }
-      const nextRecs = [...map.values()].sort((a, b) => (
-        `${b.date || ''} ${b.timeIn || ''}`.localeCompare(`${a.date || ''} ${a.timeIn || ''}`)
-      ));
+      const nextRecs = [...map.values()].sort((a, b) => recChronoKey(b).localeCompare(recChronoKey(a)));
       if (stableStringify(nextRecs) !== stableStringify(localRecs)) saveRecords(nextRecs);
     }
 
-    // 2) Sync active "อยู่ในห้องพยาบาล" list (reflects check-ins, edits, check-outs & deletions from all devices!)
+    // 2) Sync active "อยู่ในห้องพยาบาล" list
     if (Array.isArray(payload.open)) {
       const prevOpen = getOpen();
       const nextOpen = {};
-      // Keep unsent local check-ins until flushed
       for (const [id, item] of Object.entries(prevOpen)) {
         if (pendingRecIds.has(id)) nextOpen[id] = item;
       }
-      for (const r of payload.open) {
-        if (!r?.id || pendingRecIds.has(r.id)) continue;
+      for (const rawR of payload.open) {
+        if (!rawR?.id || pendingRecIds.has(rawR.id)) continue;
+        const r = normalizeRecord(rawR);
         const [h, m] = String(r.timeIn || '08:00').split(':').map(Number);
         const start = new Date(`${r.date}T${String(h || 0).padStart(2, '0')}:${String(m || 0).padStart(2, '0')}:00+07:00`).getTime();
         nextOpen[r.id] = {
@@ -4828,7 +4809,7 @@ async function pullFromSheets(silent = false) {
       if (stableStringify(nextOpen) !== stableStringify(prevOpen)) setOpen(nextOpen);
     }
 
-    // 3) Sync custom students + newly learned 3-channel faces (mustache/hairstyle updates!) across devices
+    // 3) Sync custom students + newly learned 3-channel faces
     if (Array.isArray(payload.students) && payload.students.length) {
       const custom = getCustomStudents();
       let stChanged = false;
@@ -4860,7 +4841,7 @@ async function pullFromSheets(silent = false) {
       }
     }
 
-    // 4) Sync shared clinic settings & staff accounts (v3+)
+    // 4) Sync shared clinic settings & staff accounts (v3/v4)
     if (payload.settings && !pendingSettings) {
       const st = payload.settings;
       const remoteTs = Number(st.updatedAt || 0);
@@ -5715,61 +5696,39 @@ $('#cfgLite').addEventListener('change', async () => {
   if (cameraReady) { try { await startCamera(); } catch { /* ignore */ } }
 });
 
-$('#btnSaveUrl').addEventListener('click', () => {
-  cfg.url = $('#cfgUrl').value.trim();
-  saveCfg();
-  updateQueueInfo();
-  if (cfg.url) {
-    flushQueue();
-    pullFromSheets(false);
-  }
-  toast(cfg.url ? 'บันทึกการเชื่อมต่อและเริ่มซิงก์แล้ว' : 'ล้างการเชื่อมต่อแล้ว', 'ok');
-});
-
-$('#btnCopySyncLink').addEventListener('click', async () => {
-  const url = ($('#cfgUrl').value.trim() || cfg.url || '').trim();
-  if (!url) { toast('กรุณาวางและบันทึก URL Google Sheets ก่อน', 'bad'); return; }
-  if (url !== cfg.url) { cfg.url = url; saveCfg(); updateQueueInfo(); }
+$('#btnCopySyncLink')?.addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(getShareWebUrl());
-    toast('คัดลอกลิงก์เชื่อมเครื่องอื่นแล้ว — เปิดลิงก์นี้บนมือถือหรือคอมเพื่อซิงก์ทันที', 'ok');
+    toast('คัดลอกลิงก์เว็บไซต์แล้ว — เปิดบนมือถือหรือคอมทุกเครื่องจะเชื่อม Google Sheets เดียวกันทันที', 'ok');
   } catch {
     toast('คัดลอกไม่สำเร็จ — สามารถเปิด QR Code ให้มือถือสแกนแทนได้', 'bad');
   }
 });
 
-$('#btnTest').addEventListener('click', async () => {
+$('#btnTest')?.addEventListener('click', async () => {
   const m = $('#testMsg');
-  const url = $('#cfgUrl').value.trim();
-  if (!url) { m.className = 'msg'; m.textContent = 'กรุณาวาง URL ก่อนทดสอบ'; return; }
-  m.className = 'msg ok'; m.textContent = 'กำลังทดสอบการเชื่อมต่อ…';
+  m.className = 'msg ok'; m.textContent = 'กำลังทดสอบการเชื่อมต่อ Google Sheets…';
   try {
-    if (isKvdbUrl(url)) {
-      const st = await fetch(`${kvdbBase(url)}/state`, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-      m.className = 'msg ok';
-      m.textContent = st ? `เชื่อมต่อคลาวด์สำเร็จ (${Array.isArray(st.records) ? st.records.length : 0} รายการ)` : 'เชื่อมต่อคลาวด์สำเร็จ (ยังไม่มีข้อมูล)';
-      return;
-    }
-    const j = await (await fetch(url)).json();
+    const j = await (await fetch(LOCKED_SYNC_URL, { cache: 'no-store' })).json();
     if (!j.ok) throw new Error();
+    if (j.version) remoteScriptVersion = Number(j.version);
     m.className = 'msg ok';
     m.textContent = `เชื่อมต่อสำเร็จ: ${j.sheet}${j.version ? ` (v${j.version})` : ''}`;
   } catch {
     m.className = 'msg';
-    m.textContent = 'เชื่อมต่อไม่ได้ โปรดตรวจสอบ URL และสิทธิ์ Anyone';
+    m.textContent = 'เชื่อมต่อไม่ได้ โปรดตรวจสอบอินเทอร์เน็ตหรือสิทธิ์ Anyone ของ Apps Script';
   }
 });
 
-$('#btnPullSheets').addEventListener('click', () => {
-  if (!cfg.url) { toast('กรุณาบันทึก URL Google Sheets ก่อน', 'bad'); return; }
+$('#btnPullSheets')?.addEventListener('click', () => {
   pullFromSheets(false);
 });
 
-$('#btnCopyGas').addEventListener('click', async () => {
+$('#btnCopyGas')?.addEventListener('click', async () => {
   try {
     const code = await (await fetch('./apps-script/Code.gs')).text();
     await navigator.clipboard.writeText(code);
-    toast('คัดลอกโค้ด Apps Script v3 แล้ว นำไปวางใน Google Sheets ได้เลย', 'ok');
+    toast('คัดลอกโค้ด Apps Script v4 แล้ว นำไปวางใน Google Sheets ได้เลย', 'ok');
   } catch {
     toast('ไม่สามารถคัดลอกอัตโนมัติได้ เปิดดูที่ไฟล์ apps-script/Code.gs', 'bad');
   }
@@ -5799,7 +5758,7 @@ $('#importJsonFile').addEventListener('change', async (e) => {
   if (!file) return;
   try {
     const dump = JSON.parse(await file.text());
-    if (dump.cfg) { Object.assign(cfg, dump.cfg); saveCfg(); }
+    if (dump.cfg) { Object.assign(cfg, dump.cfg, { url: LOCKED_SYNC_URL }); saveCfg(); }
     if (Array.isArray(dump.accounts)) setAccounts(dump.accounts);
     if (dump.customStudents) setCustomStudents(dump.customStudents);
     if (Array.isArray(dump.records)) saveRecords(dump.records);
@@ -5825,7 +5784,6 @@ function getShareWebUrl() {
   const u = new URL(window.location.href);
   u.search = '';
   u.hash = '';
-  if (cfg.url) u.searchParams.set('sync', cfg.url);
   return u.href;
 }
 
