@@ -1576,8 +1576,8 @@ async function startCamera() {
     }
 
     const isPortraitPhone = window.innerHeight > window.innerWidth && window.innerWidth < 768;
-    const idealW = isPortraitPhone ? 480 : ((cfg.lite || runtimeLiteDetector) ? 640 : 960);
-    const idealH = isPortraitPhone ? 640 : ((cfg.lite || runtimeLiteDetector) ? 480 : 720);
+    const idealW = isPortraitPhone ? 480 : 640;
+    const idealH = isPortraitPhone ? 640 : 480;
 
     stream = await acquireCameraStream(facing, idealW, idealH);
     const v = $('#video');
@@ -2924,10 +2924,10 @@ function scheduleScan(ms) {
 
 function shouldPauseInference() {
   if (!scanning || !cameraReady || !detectorReady || document.hidden) return true;
-  if (matchLockPending || hudMatchActive) return true;
-  if ($('#studentModal').open || $('#detailModal').open || $('#passModal').open || $('#bulkModal').open || $('#qrModal').open) return true;
+  if (matchLockPending || hudMatchActive || locked !== null) return true;
+  if ($('#studentModal').open || $('#detailModal').open || $('#passModal').open || $('#bulkModal').open || $('#qrModal').open || $('#cmdModal')?.open) return true;
   if (isMobileLayout()) {
-    if (activeTab !== 'scan' || locked !== null) return true;
+    if (activeTab !== 'scan') return true;
   } else if (deskMode !== 'home') {
     return true;
   }
@@ -2946,19 +2946,19 @@ function avgCanvasBrightness(ctx, w, h) {
   } catch { return 100; }
 }
 
-async function runSingleDetector(canvas, opts, withExpr = true) {
+async function runSingleDetector(canvas, opts, withExpr = false) {
   let task = faceapi.detectSingleFace(canvas, opts).withFaceLandmarks();
   if (withExpr && exprNetReady) task = task.withFaceExpressions();
   return task;
 }
 
 // Self-healing universal face detector:
-// - Alternates SSD MobileNet v1 and TinyFaceDetector so faces are never missed
-// - Auto-adapts to fast TinyFaceDetector on slow/budget phones (>480ms SSD)
-// - Auto-switches TF.js WebGL -> CPU if a phone GPU throws or outputs silent empty detections on bright frames
-async function detectBestFaceOnCanvas(canvas, { forceDual = false, withExpr = true } = {}) {
-  const preferSsd = ssdNetReady && tfBackendMode !== 'cpu' && (forceDual || (cfg.highAcc && !cfg.lite && !runtimeLiteDetector));
-  const tinyInput = tfBackendMode === 'cpu' ? 160 : ((cfg.lite || runtimeLiteDetector) ? 224 : 320);
+// - Uses ultra-fast TinyFaceDetector (224px) for smooth lag-free live video on BOTH desktop & mobile
+// - Uses SSD MobileNet v1 automatically on forceDual (Snap-to-Scan / Photo upload) or fallback when Tiny misses
+// - Auto-switches TF.js WebGL -> CPU if a GPU throws or outputs silent empty detections on bright frames
+async function detectBestFaceOnCanvas(canvas, { forceDual = false, withExpr = false } = {}) {
+  const preferSsd = ssdNetReady && tfBackendMode !== 'cpu' && forceDual;
+  const tinyInput = tfBackendMode === 'cpu' ? 160 : 224;
   const ssdOpts = ssdNetReady ? new faceapi.SsdMobilenetv1Options({ minConfidence: 0.22 }) : null;
   const tinyOpts = tinyNetReady ? new faceapi.TinyFaceDetectorOptions({ inputSize: tinyInput, scoreThreshold: 0.22 }) : null;
 
@@ -3028,7 +3028,7 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
   const targetH = srcCanvas.height;
   autoEnhanceOffscreen(srcCtx, targetW, targetH);
 
-  const det = await detectBestFaceOnCanvas(srcCanvas, { forceDual: forceInstant || isPhoto, withExpr: !isTouchMobile() });
+  const det = await detectBestFaceOnCanvas(srcCanvas, { forceDual: forceInstant || isPhoto, withExpr: false });
 
   if (!det) {
     if (!isPhoto) {
@@ -3338,8 +3338,8 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
 async function analyzeCurrentFrame(forceInstant = false) {
   const v = $('#video');
   if (v.readyState < 2 || !v.videoWidth || !v.videoHeight || !detectorReady) return 'not_ready';
-  // 224px on mobile matches TinyFaceDetector inputSize 1:1 (zero extra TF.js resize overhead!)
-  const maxDim = forceInstant ? 420 : ((cfg.lite || runtimeLiteDetector) ? 224 : 320);
+  // 224px matches TinyFaceDetector inputSize 1:1 (zero extra TF.js resize & minimal CPU pixel copy!)
+  const maxDim = forceInstant ? 420 : 224;
   const longest = Math.max(v.videoWidth, v.videoHeight);
   const downScale = Math.min(1, maxDim / longest);
   const targetW = Math.max(120, Math.round(v.videoWidth * downScale));
@@ -3355,18 +3355,18 @@ async function analyzeCurrentFrame(forceInstant = false) {
 
 async function runScanStep() {
   if (shouldPauseInference()) {
-    scheduleScan(200);
+    scheduleScan(260);
     return;
   }
-  let nextDelay = (cfg.lite || runtimeLiteDetector) ? 55 : 50;
+  let nextDelay = (cfg.lite || runtimeLiteDetector) ? 110 : 95;
   try {
     const res = await analyzeCurrentFrame(false);
-    if (res === 'no_face') nextDelay = emptyFrames > 10 ? 160 : 85;
-    else if (res === 'confirming' || res === 'warming') nextDelay = 35;
+    if (res === 'no_face') nextDelay = emptyFrames > 8 ? 300 : 160;
+    else if (res === 'confirming' || res === 'warming') nextDelay = 65;
     else if (res === 'matched') nextDelay = 780;
   } catch (e) {
     console.warn(e);
-    nextDelay = 200;
+    nextDelay = 240;
   }
   scheduleScan(nextDelay);
 }
@@ -4157,7 +4157,7 @@ function renderAnalytics(list) {
   const supMap = new Map();
   const hourBuckets = new Map();
   for (let h = 7; h <= 16; h++) hourBuckets.set(h, 0);
-  const gradeCounts = { 'ม.1': 0, 'ม.4': 0, 'ม.6': 0, 'อื่นๆ': 0 };
+  const gradeCounts = { 'ม.1': 0, 'ม.4': 0, 'ม.6': 0, 'ครู/บุคลากร': 0, 'อื่นๆ': 0 };
 
   for (const r of list) {
     for (const s of String(r.symptom || '').split(',').map((x) => x.trim()).filter(Boolean)) {
@@ -4174,10 +4174,11 @@ function renderAnalytics(list) {
       const hr = Math.max(7, Math.min(16, Number(hm[1])));
       hourBuckets.set(hr, (hourBuckets.get(hr) || 0) + 1);
     }
-    const rm = String(r.room || '');
+    const rm = String(r.room || '').trim();
     if (rm.startsWith('ม.1')) gradeCounts['ม.1']++;
     else if (rm.startsWith('ม.4')) gradeCounts['ม.4']++;
     else if (rm.startsWith('ม.6')) gradeCounts['ม.6']++;
+    else if (/^(ครู|บุคลากร|อาจารย์|ผู้บริหาร|เจ้าหน้าที่)/.test(rm)) gradeCounts['ครู/บุคลากร']++;
     else gradeCounts['อื่นๆ']++;
   }
 
@@ -4188,7 +4189,7 @@ function renderAnalytics(list) {
     <div class="insight-card">
       <h4>ช่วงเวลาที่เข้าห้องพยาบาล (รายชั่วโมง)</h4>
       ${list.length ? `
-        <div class="hr-chart" role="img" aria-label="กราฟจำนวนนักเรียนตามช่วงเวลา">
+        <div class="hr-chart" role="img" aria-label="กราฟจำนวนผู้เข้าใช้ตามช่วงเวลา">
           ${hrVals.map(([h, v]) => {
             const pct = v ? Math.max(12, Math.round((v / maxHr) * 100)) : 4;
             const peak = v > 0 && v === maxHr;
@@ -4201,11 +4202,12 @@ function renderAnalytics(list) {
         </div>` : '<p class="muted sm">ยังไม่มีข้อมูล</p>'}
     </div>`;
 
-  // 2) Grade breakdown pure-SVG Donut chart
+  // 2) Grade & Staff breakdown pure-SVG Donut chart
   const gradePalette = [
     ['ม.1', '#0f766e'],
     ['ม.4', '#0284c7'],
     ['ม.6', '#4f46e5'],
+    ['ครู/บุคลากร', '#d97706'],
     ['อื่นๆ', '#94a3b8'],
   ];
   const totalG = list.length || 0;
@@ -4985,6 +4987,7 @@ async function pullFromSheets(silent = false) {
     const pendingStudentCodes = new Set(pendingQueue.filter((x) => x.code && (x.action === 'upsertStudent' || x.action === 'deleteStudent')).map((x) => String(x.code)));
     const pendingSettings = pendingQueue.some((x) => x.action === 'saveSettings');
 
+    let dataChanged = false;
     // 1) Sync full history (normalized timeIn/timeOut + lossless supplies unpack)
     if (Array.isArray(payload.rows)) {
       const cutoffDate = new Date();
@@ -5001,7 +5004,10 @@ async function pullFromSheets(silent = false) {
         map.set(rawRow.id, normalizeRecord(rawRow));
       }
       const nextRecs = [...map.values()].sort((a, b) => recChronoKey(b).localeCompare(recChronoKey(a)));
-      if (stableStringify(nextRecs) !== stableStringify(localRecs)) saveRecords(nextRecs);
+      if (stableStringify(nextRecs) !== stableStringify(localRecs)) {
+        saveRecords(nextRecs);
+        dataChanged = true;
+      }
     }
 
     // 2) Sync active "อยู่ในห้องพยาบาล" list
@@ -5031,7 +5037,10 @@ async function pullFromSheets(silent = false) {
           symptom: r.symptom || '',
         };
       }
-      if (stableStringify(nextOpen) !== stableStringify(prevOpen)) setOpen(nextOpen);
+      if (stableStringify(nextOpen) !== stableStringify(prevOpen)) {
+        setOpen(nextOpen);
+        dataChanged = true;
+      }
     }
 
     // 3) Sync custom students + newly learned 3-channel faces
@@ -5062,6 +5071,7 @@ async function pullFromSheets(silent = false) {
       if (stChanged) {
         setCustomStudents(custom);
         rebuildStudentIndex();
+        dataChanged = true;
         if (adminSession && (activeTab === 'admin' || deskMode === 'admin')) renderAdminStudents();
       }
     }
@@ -5081,12 +5091,15 @@ async function pullFromSheets(silent = false) {
         saveCfg();
         if (Array.isArray(st.accounts) && st.accounts.length) setAccounts(st.accounts);
         renderDynamicChips();
+        dataChanged = true;
         if (adminSession && (activeTab === 'admin' || deskMode === 'admin')) renderAdminView();
       }
     }
 
-    renderRest();
-    renderHistory();
+    if (dataChanged || !silent) {
+      renderRest();
+      renderHistory();
+    }
     updateQueueInfo();
     if (!silent) toast('ซิงก์ข้อมูลล่าสุดกับ Google Sheets เรียบร้อย', 'ok');
   } catch (e) {
@@ -5236,8 +5249,13 @@ function renderAdminView() {
   renderAdminSystem();
 }
 
-/* ---- Admin Tab 1: Students CRUD + Grade Filters + Bulk CSV ---- */
+/* ---- Admin Tab 1: Students & Staff CRUD + Grade Filters + Bulk CSV ---- */
+const STAFF_CATEGORY = 'ครู / บุคลากร';
+function isStaffRoom(room) {
+  return /^(ครู|บุคลากร|อาจารย์|ผู้บริหาร|เจ้าหน้าที่)/.test(String(room || '').trim());
+}
 function studentGrade(room) {
+  if (isStaffRoom(room)) return STAFF_CATEGORY;
   const m = String(room || '').match(/^(ม\.\d+|ป\.\d+)/);
   return m ? m[1] : 'อื่นๆ';
 }
@@ -5247,16 +5265,20 @@ let adminStudentLimit = 100;
 
 function renderAdminGradeFilters() {
   const counts = new Map();
+  counts.set(STAFF_CATEGORY, 0);
   for (const s of students) {
     const g = studentGrade(s.room);
     counts.set(g, (counts.get(g) || 0) + 1);
   }
-  const grades = [...counts.keys()].sort((a, b) => a.localeCompare(b, 'th', { numeric: true }));
+  const grades = [...counts.keys()]
+    .filter((g) => g !== STAFF_CATEGORY)
+    .sort((a, b) => a.localeCompare(b, 'th', { numeric: true }));
+  grades.push(STAFF_CATEGORY);
   if (adminGradeFilter !== 'all' && !counts.has(adminGradeFilter)) adminGradeFilter = 'all';
   const box = $('#adminGradeFilters');
   box.innerHTML = [
-    `<button type="button" class="${adminGradeFilter === 'all' ? 'active' : ''}" data-gf="all">ทุกชั้น (${students.length})</button>`,
-    ...grades.map((g) => `<button type="button" class="${adminGradeFilter === g ? 'active' : ''}" data-gf="${esc(g)}">${esc(g)} (${counts.get(g)})</button>`),
+    `<button type="button" class="${adminGradeFilter === 'all' ? 'active' : ''}" data-gf="all">ทั้งหมด (${students.length})</button>`,
+    ...grades.map((g) => `<button type="button" class="${adminGradeFilter === g ? 'active' : ''}" data-gf="${esc(g)}">${esc(g)} (${counts.get(g) || 0})</button>`),
   ].join('');
   $$('[data-gf]', box).forEach((b) => b.addEventListener('click', () => {
     adminGradeFilter = b.dataset.gf;
@@ -5280,8 +5302,9 @@ function renderAdminGradeFilters() {
       const rooms = [...rCounts.keys()].sort((a, b) => a.localeCompare(b, 'th', { numeric: true }));
       if (adminRoomFilter !== 'all' && !rCounts.has(adminRoomFilter)) adminRoomFilter = 'all';
       rbox.hidden = rooms.length <= 1;
+      const allLbl = adminGradeFilter === STAFF_CATEGORY ? 'ทุกกลุ่มงาน' : 'ทุกห้อง';
       rbox.innerHTML = [
-        `<button type="button" class="${adminRoomFilter === 'all' ? 'active' : ''}" data-rf="all">ทุกห้อง (${counts.get(adminGradeFilter)})</button>`,
+        `<button type="button" class="${adminRoomFilter === 'all' ? 'active' : ''}" data-rf="all">${allLbl} (${counts.get(adminGradeFilter) || 0})</button>`,
         ...rooms.map((rm) => `<button type="button" class="${adminRoomFilter === rm ? 'active' : ''}" data-rf="${esc(rm)}">${esc(rm)} (${rCounts.get(rm)})</button>`),
       ].join('');
       $$('[data-rf]', rbox).forEach((b) => b.addEventListener('click', () => {
@@ -5307,14 +5330,25 @@ function renderAdminStudents() {
   });
 
   const withFace = students.filter((s) => s.d.length > 0).length;
+  const staffCount = students.filter((s) => isStaffRoom(s.room)).length;
   const customCount = Object.values(getCustomStudents()).filter((x) => !x._deleted).length;
   const showCount = Math.min(filtered.length, adminStudentLimit);
-  $('#adminStudentSummary').textContent = `ทั้งหมด ${students.length} คน · มีข้อมูลใบหน้า ${withFace} คน · เพิ่ม/แก้ไขเอง ${customCount} คน (แสดง ${showCount} จาก ${filtered.length} คน)`;
+  $('#adminStudentSummary').textContent = `ทั้งหมด ${students.length} คน (ครู/บุคลากร ${staffCount} คน) · มีใบหน้า ${withFace} คน · เพิ่ม/แก้ไขเอง ${customCount} คน (แสดง ${showCount} จาก ${filtered.length} คน)`;
 
   const box = $('#adminStudentList');
   const slice = filtered.slice(0, adminStudentLimit);
   if (!slice.length) {
-    box.innerHTML = '<div class="empty"><svg class="ic"><use href="#i-users"/></svg><span>ไม่พบรายชื่อนักเรียน</span></div>';
+    if (adminGradeFilter === STAFF_CATEGORY && !q) {
+      box.innerHTML = `
+        <div class="empty">
+          <svg class="ic"><use href="#i-user"/></svg>
+          <span>ยังไม่มีรายชื่อครูหรือบุคลากรในระบบ</span>
+          <button type="button" class="btn sm primary" id="btnEmptyAddStaff" style="margin-top:6px"><svg class="ic"><use href="#i-plus"/></svg>เพิ่มครู / บุคลากรและเก็บใบหน้า</button>
+        </div>`;
+      $('#btnEmptyAddStaff')?.addEventListener('click', () => openStudentModal(null, 'staff'));
+      return;
+    }
+    box.innerHTML = '<div class="empty"><svg class="ic"><use href="#i-users"/></svg><span>ไม่พบรายชื่อที่ค้นหา</span></div>';
     return;
   }
 
@@ -5322,13 +5356,14 @@ function renderAdminStudents() {
     const faceTag = s.d.length
       ? `<span class="tag ok">${s.d.length} มุมใบหน้า</span>`
       : '<span class="tag bad">ยังไม่มีใบหน้า</span>';
+    const staffTag = isStaffRoom(s.room) ? '<span class="tag info">ครู/บุคลากร</span>' : '';
     const customTag = s.custom ? '<span class="tag pri">ปรับแต่ง</span>' : '';
     const allergyTag = (s.allergy || s.chronic) ? '<span class="tag warn">แพ้ยา/โรค</span>' : '';
     return `
       <div class="st-row">
         <img src="${s.photo || AVATAR_FALLBACK}" alt="" width="46" height="46" loading="lazy">
         <div>
-          <div class="nm">${esc(s.name)} ${faceTag} ${customTag} ${allergyTag}</div>
+          <div class="nm">${esc(s.name)} ${staffTag} ${faceTag} ${customTag} ${allergyTag}</div>
           <div class="sub">รหัส ${esc(s.code)} · ${esc(s.room)}${s.no ? ` เลขที่ ${s.no}` : ''}${s.advisor ? ` · ${esc(s.advisor)}` : ''}</div>
         </div>
         <div class="acts">
@@ -5369,7 +5404,8 @@ $$('#adminStudentFilters button').forEach((b) => {
     renderAdminStudents();
   });
 });
-$('#btnAddStudent').addEventListener('click', () => openStudentModal(null));
+$('#btnAddStudent').addEventListener('click', () => openStudentModal(null, 'student'));
+$('#btnAddStaff')?.addEventListener('click', () => openStudentModal(null, 'staff'));
 
 /* ---- Bulk CSV Import Modal (e.g. M.3 roster) ---- */
 const bulkDlg = $('#bulkModal');
@@ -5478,25 +5514,66 @@ function updateEnrollUI() {
   $('#btnEnrollClearFaces').classList.toggle('hidden', enrollDescriptors.length === 0);
 }
 
+const KNOWN_PREFIXES = ['ว่าที่ ร.ต.', 'รอง ผอ.', 'นางสาว', 'เด็กชาย', 'เด็กหญิง', 'นาย', 'นาง', 'ครู', 'ผอ.'];
 function splitName(fullName) {
-  const m = String(fullName || '').match(/^(นาย|นางสาว|เด็กชาย|เด็กหญิง)\s*(\S+)\s*(.*)$/);
-  if (m) return { prefix: m[1], first: m[2], last: m[3] || '' };
-  const parts = String(fullName || '').trim().split(/\s+/);
+  const txt = String(fullName || '').trim();
+  for (const p of KNOWN_PREFIXES) {
+    if (txt.startsWith(p)) {
+      const rest = txt.slice(p.length).trim();
+      const parts = rest.split(/\s+/);
+      return { prefix: p, first: parts[0] || '', last: parts.slice(1).join(' ') };
+    }
+  }
+  const parts = txt.split(/\s+/);
   return { prefix: 'นาย', first: parts[0] || '', last: parts.slice(1).join(' ') };
 }
 
-function openStudentModal(code) {
+function nextAutoStaffCode() {
+  let maxN = 0;
+  for (const s of students) {
+    const m = String(s.code || '').match(/^T(\d+)$/i);
+    if (m) maxN = Math.max(maxN, Number(m[1]));
+  }
+  let n = maxN + 1;
+  while (byCode.has(`T${String(n).padStart(3, '0')}`)) n++;
+  return `T${String(n).padStart(3, '0')}`;
+}
+
+function applyPersonCategoryUI(cat, isNew = false) {
+  const isStaff = cat === 'staff';
+  if ($('#sfCodeLabel')) $('#sfCodeLabel').textContent = isStaff ? 'รหัสครู / บุคลากร (เว้นว่างสร้างอัตโนมัติ)' : 'เลขประจำตัวนักเรียน *';
+  $('#sfCode').required = !isStaff;
+  $('#sfCode').placeholder = isStaff ? 'เช่น T001 (เว้นว่างได้)' : 'เช่น 15999';
+  if ($('#sfRoomLabel')) $('#sfRoomLabel').textContent = isStaff ? 'ตำแหน่ง / กลุ่มสาระ *' : 'ชั้น / ห้อง *';
+  $('#sfRoom').placeholder = isStaff ? 'เช่น ครู / บุคลากร, ครู / กลุ่มสาระวิทย์' : 'เช่น ม.5/2 หรือ ม.6/1';
+  $('#sfNoField')?.classList.toggle('hidden', isStaff);
+  $('#sfAdvisorField')?.classList.toggle('hidden', isStaff);
+  if ($('#sfPhoneLabel')) $('#sfPhoneLabel').textContent = isStaff ? 'เบอร์ติดต่อส่วนตัว / ฉุกเฉิน' : 'เบอร์ติดต่อผู้ปกครอง / ฉุกเฉิน';
+  if (isNew) {
+    $('#studentModalTitle').textContent = isStaff ? 'เพิ่มครู / บุคลากรใหม่' : 'เพิ่มนักเรียนใหม่';
+    if (isStaff && !$('#sfRoom').value.trim()) $('#sfRoom').value = STAFF_CATEGORY;
+    if (!isStaff && $('#sfRoom').value.trim() === STAFF_CATEGORY) $('#sfRoom').value = '';
+    if (isStaff && ($('#sfPrefix').value === 'เด็กชาย' || $('#sfPrefix').value === 'เด็กหญิง')) $('#sfPrefix').value = 'ครู';
+  }
+}
+$('#sfCategory')?.addEventListener('change', () => applyPersonCategoryUI($('#sfCategory').value, !enrollEditingCode));
+
+function openStudentModal(code, defaultCat = 'student') {
   stopEnrollCamera();
   enrollEditingCode = code;
   const s = code ? byCode.get(code) : null;
-  $('#studentModalTitle').textContent = s ? `แก้ไขข้อมูล: ${s.name}` : 'เพิ่มนักเรียนใหม่';
+  const isStaff = s ? isStaffRoom(s.room) : defaultCat === 'staff';
+  $('#studentModalTitle').textContent = s
+    ? `แก้ไขข้อมูล${isStaff ? 'ครู/บุคลากร' : ''}: ${s.name}`
+    : (isStaff ? 'เพิ่มครู / บุคลากรใหม่' : 'เพิ่มนักเรียนใหม่');
   $('#enrollMsg').textContent = '';
 
   if (s) {
     const nm = splitName(s.name);
+    if ($('#sfCategory')) $('#sfCategory').value = isStaff ? 'staff' : 'student';
     $('#sfCode').value = s.code;
     $('#sfCode').readOnly = true;
-    $('#sfPrefix').value = ['นาย', 'นางสาว', 'เด็กชาย', 'เด็กหญิง'].includes(nm.prefix) ? nm.prefix : 'นาย';
+    $('#sfPrefix').value = KNOWN_PREFIXES.includes(nm.prefix) ? nm.prefix : 'นาย';
     $('#sfFirst').value = nm.first;
     $('#sfLast').value = nm.last;
     $('#sfRoom').value = s.room;
@@ -5513,7 +5590,12 @@ function openStudentModal(code) {
     $('#btnDeleteStudent').classList.remove('hidden');
   } else {
     $('#studentForm').reset();
+    if ($('#sfCategory')) $('#sfCategory').value = isStaff ? 'staff' : 'student';
     $('#sfCode').readOnly = false;
+    if (isStaff) {
+      $('#sfPrefix').value = 'ครู';
+      $('#sfRoom').value = STAFF_CATEGORY;
+    }
     enrollDescriptors = [];
     enrollWideDescriptors = [];
     enrollUpperDescriptors = [];
@@ -5522,6 +5604,7 @@ function openStudentModal(code) {
     $('#btnDeleteStudent').classList.add('hidden');
   }
 
+  applyPersonCategoryUI(isStaff ? 'staff' : 'student', !s);
   updateEnrollUI();
   stDlg.showModal();
 }
@@ -5681,25 +5764,31 @@ $('#btnEnrollClearFaces').addEventListener('click', () => {
 
 $('#studentForm').addEventListener('submit', (e) => {
   e.preventDefault();
-  const code = $('#sfCode').value.trim();
+  const isStaff = $('#sfCategory')?.value === 'staff';
+  let code = $('#sfCode').value.trim();
   const first = $('#sfFirst').value.trim();
   const last = $('#sfLast').value.trim();
-  const room = $('#sfRoom').value.trim();
+  let room = $('#sfRoom').value.trim();
+  if (isStaff && !code) code = nextAutoStaffCode();
+  if (isStaff && !room) room = STAFF_CATEGORY;
+  if (isStaff && !isStaffRoom(room)) room = `ครู / ${room}`;
   if (!code || !first || !last || !room) {
-    toast('กรุณากรอกรหัส ชื่อ นามสกุล และชั้นเรียนให้ครบ', 'bad');
+    toast('กรุณากรอกรหัส ชื่อ นามสกุล และชั้นเรียน/ตำแหน่งให้ครบ', 'bad');
     return;
   }
   if (!enrollEditingCode && byCode.has(code)) {
-    toast(`มีรหัสนักเรียน ${code} อยู่ในระบบแล้ว`, 'bad');
+    toast(`มีรหัส ${code} อยู่ในระบบแล้ว`, 'bad');
     return;
   }
 
+  const pref = $('#sfPrefix').value;
+  const fullName = `${pref}${pref.endsWith('.') ? ' ' : ''}${first} ${last}`.trim();
   const record = {
     code,
-    name: `${$('#sfPrefix').value}${first} ${last}`.trim(),
-    room: normalizeRoom(room),
-    no: $('#sfNo').value ? Number($('#sfNo').value) : '',
-    advisor: $('#sfAdvisor').value.trim(),
+    name: fullName,
+    room: isStaff ? room : normalizeRoom(room),
+    no: isStaff ? '' : ($('#sfNo').value ? Number($('#sfNo').value) : ''),
+    advisor: isStaff ? '' : $('#sfAdvisor').value.trim(),
     allergy: $('#sfAllergy').value.trim(),
     chronic: $('#sfChronic').value.trim(),
     phone: $('#sfPhone').value.trim(),

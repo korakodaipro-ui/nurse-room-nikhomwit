@@ -358,9 +358,7 @@ html.boot-session .boot-splash { display: flex; }
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  background: rgba(255, 255, 255, .84);
-  backdrop-filter: saturate(1.6) blur(16px);
-  -webkit-backdrop-filter: saturate(1.6) blur(16px);
+  background: rgba(255, 255, 255, .96);
   border-bottom: 1px solid var(--line);
   position: relative;
   z-index: 20;
@@ -681,10 +679,8 @@ html.boot-session .boot-splash { display: flex; }
   gap: 8px;
   padding: 6px 12px;
   border-radius: 99px;
-  background: rgba(15, 23, 42, .64);
+  background: rgba(15, 23, 42, .80);
   border: 1px solid rgba(255, 255, 255, .14);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   color: #f8fafc;
   font-size: 12.5px;
   font-weight: 600;
@@ -700,10 +696,8 @@ html.boot-session .boot-splash { display: flex; }
   gap: 6px;
   padding: 4px 10px;
   border-radius: 99px;
-  background: rgba(15, 118, 110, .86);
+  background: rgba(15, 118, 110, .92);
   border: 1px solid rgba(94, 234, 212, .28);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   color: #fff;
   font-size: 12px;
   font-weight: 600;
@@ -712,7 +706,7 @@ html.boot-session .boot-splash { display: flex; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.face-state.warn { background: rgba(180, 83, 9, .9); border-color: rgba(251, 191, 36, .35); }
+.face-state.warn { background: rgba(180, 83, 9, .92); border-color: rgba(251, 191, 36, .35); }
 @keyframes pulse { 70% { box-shadow: 0 0 0 8px rgba(52, 211, 153, 0); } 100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); } }
 
 .cam-btns { display: flex; gap: 6px; flex: none; }
@@ -723,15 +717,13 @@ html.boot-session .boot-splash { display: flex; }
   height: 38px;
   border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, .18);
-  background: rgba(15, 23, 42, .54);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(15, 23, 42, .72);
   color: #f8fafc;
   transition: background .15s, border-color .15s, transform .12s;
 }
-.glass-btn:hover { background: rgba(15, 23, 42, .72); }
+.glass-btn:hover { background: rgba(15, 23, 42, .88); }
 .glass-btn:active { transform: scale(.93); }
-.glass-btn.on { background: rgba(15, 118, 110, .88); border-color: rgba(94, 234, 212, .65); }
+.glass-btn.on { background: rgba(15, 118, 110, .92); border-color: rgba(94, 234, 212, .65); }
 .glass-btn .ic { width: 17px; height: 17px; }
 
 .cam-hint {
@@ -741,10 +733,8 @@ html.boot-session .boot-splash { display: flex; }
   z-index: 8;
   padding: 7px 13px;
   border-radius: 99px;
-  background: rgba(15, 23, 42, .64);
+  background: rgba(15, 23, 42, .80);
   border: 1px solid rgba(255, 255, 255, .12);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   color: #f1f5f9;
   font-size: 12.5px;
   font-weight: 500;
@@ -765,9 +755,7 @@ html.boot-session .boot-splash { display: flex; }
   align-items: center;
   gap: 6px;
   border: 1px solid rgba(94, 234, 212, .45);
-  background: rgba(15, 118, 110, .92);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(15, 118, 110, .95);
   color: #fff;
   padding: 8px 14px;
   border-radius: 99px;
