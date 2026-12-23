@@ -1145,6 +1145,16 @@ function applySessionRole(session) {
     adminSession = null;
     activeTab = 'scan';
     deskMode = 'home';
+    scanning = true;
+    matchLockPending = false;
+    hudMatchActive = false;
+    locked = null;
+    lockedInfo = null;
+    cooldown.clear();
+    cfg.landmarks = true;
+    $('#cam')?.classList.remove('paused', 'dim');
+    $('#sheet')?.classList.remove('open');
+    $('#studentBox')?.classList.add('hidden');
     $('#mainLayout').dataset.deskMode = 'home';
     $$('.view').forEach((v) => v.classList.toggle('active', v.dataset.view === 'scan'));
     $('#adminPanel').classList.add('hidden');
@@ -1213,11 +1223,20 @@ async function loginWithCredentials(username, password, remember, preValidatedSe
     msg.textContent = '';
     startApp();
 
-    // Load DB in parallel (15ms from IndexedDB cache on repeat visits!)
-    await prefetchDb();
+    // Load DB in parallel (15ms from IndexedDB cache on repeat visits!) with self-healing retry on flaky mobile networks
+    for (let attempt = 1; attempt <= 3 && !dbReady; attempt++) {
+      try {
+        await prefetchDb();
+        break;
+      } catch (dbErr) {
+        if (attempt === 3) throw dbErr;
+        await new Promise((r) => setTimeout(r, attempt * 1800));
+      }
+    }
   } catch (e) {
     console.warn(e);
-    toast('โหลดฐานข้อมูลไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่', 'bad');
+    toast('โหลดฐานข้อมูลไม่สำเร็จ กำลังลองใหม่ให้อัตโนมัติ…', 'bad');
+    setTimeout(() => { if (!dbReady) prefetchDb().catch(() => {}); }, 3500);
   } finally {
     loginInFlight = false;
     btn.disabled = false;
@@ -1600,8 +1619,9 @@ async function startCamera() {
     hideCamFallback();
     $('#cam').classList.remove('no-cam');
     $('#cam').classList.toggle('mirror', actualFacing !== 'environment');
-    setCamStatus(modelsReady ? 'พร้อมสแกน 106 จุดอัตโนมัติ' : 'กล้องพร้อมแล้ว · กำลังโหลดระบบสแกน…', 'live');
+    setCamStatus((modelsReady && dbReady) ? 'พร้อมสแกน 106 จุดอัตโนมัติ' : 'กล้องพร้อมแล้ว · กำลังโหลดระบบสแกน…', 'live');
     $('#camHint').textContent = 'มองตรงที่กล้อง สแกนอัตโนมัติทั้งหน้าปกติ ยิ้ม ใส่แมสก์ หรือบาดเจ็บ';
+    if (detectorReady) ensureScanLoop();
   })();
   try {
     return await startingCameraPromise;
@@ -2861,13 +2881,13 @@ function triggerMatchOverlay(box, pts106, lm68, scale, label, upperFocus = false
   // Paint frame 0 immediately with visible upper-face sweep so user sees lines from millisecond 0
   renderFaceHudNow(hudCurrent, false);
   hudRafId = requestAnimationFrame(tickHudLoop);
-  // Hard fallback safety cap ONLY if browser tab gets backgrounded mid-animation
+  // Hard fallback safety cap ONLY if browser tab/GPU throttles rAF mid-animation
   hudMatchSafetyTimer = setTimeout(() => {
     const cb = hudMatchRevealCb;
     hudMatchRevealCb = null;
-    if (cb) cb();
+    try { if (cb) cb(); } finally { matchLockPending = false; }
     clearOverlay();
-  }, 1100);
+  }, 850);
 }
 
 function drawFaceOverlay(box, pts106OrLm, scale, label, color, upperFocus = false) {
@@ -3282,7 +3302,13 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
       return 'matched';
     }
     if (!isPhoto && !matchLockPending && !locked) {
-      drawFaceOverlay(fullBox, null, overlayScale, 'กำลังยืนยัน…', 'hsl(182 88% 36%)', false);
+      if (Date.now() <= cool) {
+        const leftSec = Math.max(1, Math.ceil((cool - Date.now()) / 1000));
+        drawFaceOverlay(fullBox, null, overlayScale, `บันทึกแล้ว (${leftSec} วิ)`, 'hsl(150 56% 36%)', false);
+        $('#camHint').textContent = `บันทึก ${best.s._short} แล้ว · พร้อมสแกนคนถัดไป (หรือรอ ${leftSec} วิ)`;
+      } else {
+        drawFaceOverlay(fullBox, null, overlayScale, 'กำลังยืนยัน…', 'hsl(182 88% 36%)', false);
+      }
     }
     return 'confirming';
   }
@@ -3401,27 +3427,61 @@ $('#btnSnapScan').addEventListener('click', async () => {
     $('#photoScanInput').click();
     return;
   }
-  if (!modelsReady) {
+  if (!modelsReady || !arcSess) {
+    preloadModels().catch(() => {});
     toast('กำลังโหลดโมเดลสแกนใบหน้า กรุณารอสักครู่', '');
     return;
   }
+  if (!dbReady) {
+    prefetchDb().catch(() => {});
+    toast('กำลังเตรียมฐานข้อมูลนักเรียน กรุณารอสักครู่', '');
+    return;
+  }
+  if (locked) clearStudent(0);
+  matchLockPending = false;
+  hudMatchActive = false;
+  cooldown.clear();
   const btn = $('#btnSnapScan');
   btn.disabled = true;
   setCamStatus('กำลังสแกนความละเอียดสูง…', 'live');
   try {
     const res = await analyzeCurrentFrame(true);
     if (res === 'no_face') toast('ไม่พบใบหน้าในกล้อง ลองขยับให้ใบหน้าอยู่ในกรอบ', 'bad');
-    else if (res === 'unknown') toast('ยังไม่ตรงกับฐานข้อมูล — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" ได้', '');
+    else if (res === 'too_far') toast('ขยับใบหน้าเข้ามาใกล้กล้องอีกนิดแล้วลองใหม่', '');
+    else if (res === 'ambiguous') toast('ขยับเข้าใกล้และมองตรงที่กล้องอีกนิดเพื่อยืนยันตัวตน', '');
+    else if (res === 'warming') toast('กำลังเตรียมระบบจดจำใบหน้า กรุณารอสักครู่', '');
+    else if (res === 'unknown') {
+      toast(isStudentMode()
+        ? 'ไม่พบใบหน้าในระบบ กรุณามองตรงที่กล้องในที่สว่าง หรือแจ้งคุณครูห้องพยาบาล'
+        : 'ยังไม่ตรงกับฐานข้อมูล — ค้นหาชื่อแล้วกด "จำมุมหน้านี้เพิ่ม" ได้', '');
+    }
   } finally {
     btn.disabled = false;
     if (cameraReady && !locked) setCamStatus('พร้อมสแกน 106 จุดอัตโนมัติ', 'live');
   }
 });
 
-/* ---------- Open (resting) state & beds ---------- */
+/* ---------- Open (resting) state & beds (เตียงชาย 1-3 / เตียงหญิง 1-3) ---------- */
 const getOpen = () => LS.get('nr_open', {});
 const setOpen = (o) => { LS.set('nr_open', o); if (!window.__rtPulling) { try { rtBroadcast(['open']); } catch (_) {} } };
 const openFor = (code) => Object.values(getOpen()).find((r) => r.code === code);
+
+function getBedList() {
+  const total = Math.max(2, Math.min(20, Number(cfg.beds) || 6));
+  const maleN = Math.ceil(total / 2);
+  const femaleN = Math.floor(total / 2);
+  const list = [];
+  for (let i = 1; i <= maleN; i++) list.push({ label: `เตียงชาย ${i}`, short: `ชาย ${i}`, gender: 'male' });
+  for (let i = 1; i <= femaleN; i++) list.push({ label: `เตียงหญิง ${i}`, short: `หญิง ${i}`, gender: 'female' });
+  return list;
+}
+
+function detectStudentGender(name) {
+  const s = String(name || '').trim();
+  if (/^(นาย|เด็กชาย|ด\.ช\.)/.test(s)) return 'male';
+  if (/^(นางสาว|นาง|เด็กหญิง|ด\.ญ\.)/.test(s)) return 'female';
+  return '';
+}
 
 function renderBedPicker() {
   const openMap = getOpen();
@@ -3429,18 +3489,25 @@ function renderBedPicker() {
   for (const r of Object.values(openMap)) {
     if (r.bed) busyBeds.set(String(r.bed), r.name);
   }
+  const beds = getBedList();
+  const prefGender = detectStudentGender(locked?.name);
   let firstFree = '';
-  const html = [];
-  for (let i = 1; i <= cfg.beds; i++) {
-    const label = `เตียง ${i}`;
-    const busy = busyBeds.has(label);
-    if (!busy && !firstFree) firstFree = label;
-    html.push(`
-      <label class="bed-opt ${busy ? 'occupied' : ''}">
-        <input type="radio" name="bed" value="${label}" ${!busy && label === firstFree ? 'checked' : ''}>
-        <span>${label}<small>${busy ? 'ไม่ว่าง' : 'ว่าง'}</small></span>
-      </label>`);
+  if (prefGender) {
+    const matchFree = beds.find((b) => b.gender === prefGender && !busyBeds.has(b.label));
+    if (matchFree) firstFree = matchFree.label;
   }
+  if (!firstFree) {
+    const anyFree = beds.find((b) => !busyBeds.has(b.label));
+    if (anyFree) firstFree = anyFree.label;
+  }
+  const html = beds.map((b) => {
+    const busy = busyBeds.has(b.label);
+    return `
+      <label class="bed-opt bed-${b.gender} ${busy ? 'occupied' : ''}">
+        <input type="radio" name="bed" value="${b.label}" ${!busy && b.label === firstFree ? 'checked' : ''}>
+        <span>${b.label}<small>${busy ? 'ไม่ว่าง' : 'ว่าง'}</small></span>
+      </label>`;
+  });
   $('#bedPicker').innerHTML = html.join('');
 }
 
@@ -3622,7 +3689,7 @@ $('#btnStudentCheckin').addEventListener('click', () => {
     mode: 'in',
   });
   toast(`บันทึกเข้าห้องพยาบาล ${stSnap._short || stSnap.name} (ลำดับที่ ${seq || 1} ของวันนี้) · กรุณาติดต่อพี่พยาบาล/ยุวอาสา`, 'ok');
-  clearStudent(8500);
+  clearStudent(3500);
   renderRest();
   renderHistory();
 });
@@ -3960,33 +4027,31 @@ function renderRest() {
   tabBadge.textContent = list.length;
   tabBadge.classList.toggle('hidden', list.length === 0);
 
-  // Bed overview strip (with live elapsed duration & color-coded progress bar)
+  // Bed overview strip (เตียงชาย 1-3 / เตียงหญิง 1-3 with live duration & progress bar)
   const byBed = new Map();
   for (const r of list) if (r.bed) byBed.set(r.bed, r);
-  const tiles = [];
-  for (let i = 1; i <= cfg.beds; i++) {
-    const label = `เตียง ${i}`;
-    const occ = byBed.get(label);
+  const beds = getBedList();
+  const tiles = beds.map((b) => {
+    const occ = byBed.get(b.label);
     if (occ) {
       const s = byCode.get(occ.code);
       const m = mins(occ.startMs);
       const lvl = m >= 60 ? 'long' : m >= 30 ? 'warn' : 'ok';
       const pct = Math.min(100, Math.max(10, Math.round((m / 60) * 100)));
       const shortDur = m < 60 ? `${m} น.` : `${Math.floor(m / 60)}ชม.${m % 60 ? `${m % 60}น.` : ''}`;
-      tiles.push(`
-        <button type="button" class="bed-tile busy ${lvl}" data-open-id="${esc(occ.id)}" title="แตะเพื่อดูรายละเอียดหรือบันทึกออก">
-          <b><span>${label}</span><span class="bed-dur ${lvl}">${shortDur}</span></b>
+      return `
+        <button type="button" class="bed-tile bed-${b.gender} busy ${lvl}" data-open-id="${esc(occ.id)}" title="${b.label} · แตะเพื่อดูรายละเอียดหรือบันทึกออก">
+          <b><span>${b.label}</span><span class="bed-dur ${lvl}">${shortDur}</span></b>
           <span class="bed-who">${esc(s?._short || occ.name)}</span>
           <i class="bed-bar" aria-hidden="true"><em style="width:${pct}%"></em></i>
-        </button>`);
-    } else {
-      tiles.push(`
-        <div class="bed-tile">
-          <b><span>${label}</span><i class="dot"></i></b>
-          <span class="bed-who">ว่าง</span>
-        </div>`);
+        </button>`;
     }
-  }
+    return `
+      <div class="bed-tile bed-${b.gender}">
+        <b><span>${b.label}</span><i class="dot"></i></b>
+        <span class="bed-who">ว่าง</span>
+      </div>`;
+  });
   $('#bedOverview').innerHTML = tiles.join('');
   $$('[data-open-id]', $('#bedOverview')).forEach((b) => {
     b.addEventListener('click', () => openDetailModal(b.dataset.openId));
@@ -4363,17 +4428,15 @@ function openDetailModal(id, editMode = false) {
     for (const r of Object.values(openMap)) {
       if (r.bed && r.id !== id) busyBeds.set(String(r.bed), r.name);
     }
-    const bedHtml = [];
-    for (let i = 1; i <= cfg.beds; i++) {
-      const label = `เตียง ${i}`;
-      const busy = busyBeds.has(label);
-      const checked = rec.bed === label;
-      bedHtml.push(`
-        <label class="bed-opt ${busy ? 'occupied' : ''}">
-          <input type="radio" name="erBed" value="${label}" ${checked ? 'checked' : ''}>
-          <span>${label}<small>${busy ? 'ไม่ว่าง' : 'ว่าง'}</small></span>
-        </label>`);
-    }
+    const bedHtml = getBedList().map((b) => {
+      const busy = busyBeds.has(b.label);
+      const checked = rec.bed === b.label;
+      return `
+        <label class="bed-opt bed-${b.gender} ${busy ? 'occupied' : ''}">
+          <input type="radio" name="erBed" value="${b.label}" ${checked ? 'checked' : ''}>
+          <span>${b.label}<small>${busy ? 'ไม่ว่าง' : 'ว่าง'}</small></span>
+        </label>`;
+    });
 
     body.innerHTML = `
       <form id="editRecForm">

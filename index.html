@@ -18,7 +18,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=39">
+<link rel="stylesheet" href="style.css?v=40">
 <script>
 try {
   var _s = JSON.parse(localStorage.getItem('nr_session') || 'null');
@@ -292,8 +292,8 @@ try {
         <!-- แท็บย่อย 2: ตั้งค่าคลินิก (ยา อาการ เตียง) -->
         <div class="apane" data-apane="clinic">
           <div class="admin-card">
-            <h3>จำนวนเตียงนอนพัก</h3>
-            <p class="muted sm">แสดงสถานะเตียงว่าง/ไม่ว่างในหน้าบันทึกและหน้านอนพัก</p>
+            <h3>จำนวนเตียงนอนพัก (แบ่งเตียงชาย / เตียงหญิงอัตโนมัติ)</h3>
+            <p class="muted sm">แสดงสถานะเตียงว่าง/ไม่ว่างในหน้าบันทึกและหน้านอนพัก (เช่น 6 เตียง = ชาย 1–3 และ หญิง 1–3)</p>
             <div class="inline-row">
               <input id="cfgBeds" class="input" type="number" min="1" max="20" style="max-width:110px">
               <button class="btn primary sm" id="btnSaveBeds" type="button">บันทึกจำนวนเตียง</button>
@@ -752,6 +752,6 @@ try {
 
 <div id="toast" class="toast" role="status" aria-live="polite"><svg class="ic"><use href="#i-check"/></svg><span></span></div>
 
-<script type="module" src="app.js?v=39"></script>
+<script type="module" src="app.js?v=40"></script>
 </body>
 </html>

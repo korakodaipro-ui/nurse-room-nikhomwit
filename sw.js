@@ -1,12 +1,12 @@
-const APP_CACHE = 'nurse-room-v39';
+const APP_CACHE = 'nurse-room-v40';
 const MODEL_CACHE = 'nurse-models-v1';
 
 // Keep PRECACHE ultra-small (<1 MB) so updates install instantly without choking mobile 4G
 const PRECACHE = [
   './',
   './index.html',
-  './style.css?v=39',
-  './app.js?v=39',
+  './style.css?v=40',
+  './app.js?v=40',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
@@ -73,7 +73,7 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // App shell (index.html, versioned style.css?v=39, app.js?v=39): network-first with 4s fallback to exact cache match
+  // App shell (index.html, versioned style.css?v=40, app.js?v=40): network-first with 4s fallback to exact cache match
   e.respondWith(
     caches.open(APP_CACHE).then(async (cache) => {
       const cached = await cache.match(request);
