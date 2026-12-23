@@ -3471,8 +3471,8 @@ function getBedList() {
   const maleN = Math.ceil(total / 2);
   const femaleN = Math.floor(total / 2);
   const list = [];
-  for (let i = 1; i <= maleN; i++) list.push({ label: `เตียงชาย ${i}`, short: `ชาย ${i}`, gender: 'male' });
-  for (let i = 1; i <= femaleN; i++) list.push({ label: `เตียงหญิง ${i}`, short: `หญิง ${i}`, gender: 'female' });
+  for (let i = 1; i <= maleN; i++) list.push({ label: `เตียงชาย ${i}`, short: `ชาย ${i}`, num: i, gender: 'male' });
+  for (let i = 1; i <= femaleN; i++) list.push({ label: `เตียงหญิง ${i}`, short: `หญิง ${i}`, num: i, gender: 'female' });
   return list;
 }
 
@@ -3482,6 +3482,8 @@ function detectStudentGender(name) {
   if (/^(นางสาว|นาง|เด็กหญิง|ด\.ญ\.)/.test(s)) return 'female';
   return '';
 }
+
+const BED_COL_HEADERS = '<div class="bed-col-head male" aria-hidden="true">ชาย</div><div class="bed-col-head female" aria-hidden="true">หญิง</div>';
 
 function renderBedPicker() {
   const openMap = getOpen();
@@ -3503,12 +3505,12 @@ function renderBedPicker() {
   const html = beds.map((b) => {
     const busy = busyBeds.has(b.label);
     return `
-      <label class="bed-opt bed-${b.gender} ${busy ? 'occupied' : ''}">
+      <label class="bed-opt bed-${b.gender} ${busy ? 'occupied' : ''}" style="--bed-row:${b.num}">
         <input type="radio" name="bed" value="${b.label}" ${!busy && b.label === firstFree ? 'checked' : ''}>
-        <span>${b.label}<small>${busy ? 'ไม่ว่าง' : 'ว่าง'}</small></span>
+        <span><em class="bed-lbl-desk">${b.label}</em><em class="bed-lbl-mob">${b.num}</em><small>${busy ? 'ไม่ว่าง' : 'ว่าง'}</small></span>
       </label>`;
   });
-  $('#bedPicker').innerHTML = html.join('');
+  $('#bedPicker').innerHTML = BED_COL_HEADERS + html.join('');
 }
 
 /* ---------- Dynamic quick chips ---------- */
@@ -3776,8 +3778,9 @@ function updateFormSections(ev) {
 }
 $$('input[name="type"]').forEach((i) => i.addEventListener('change', updateFormSections));
 
-$$('.chips').forEach((box) => {
+$$('.chips[data-target]').forEach((box) => {
   const input = document.getElementById(box.dataset.target);
+  if (!input) return;
   box.addEventListener('click', (e) => {
     const b = e.target.closest('button');
     if (!b) return;
@@ -4033,6 +4036,7 @@ function renderRest() {
   const beds = getBedList();
   const tiles = beds.map((b) => {
     const occ = byBed.get(b.label);
+    const lblHtml = `<span class="bed-lbl-desk">${b.label}</span><span class="bed-lbl-mob">${b.num}</span>`;
     if (occ) {
       const s = byCode.get(occ.code);
       const m = mins(occ.startMs);
@@ -4040,19 +4044,19 @@ function renderRest() {
       const pct = Math.min(100, Math.max(10, Math.round((m / 60) * 100)));
       const shortDur = m < 60 ? `${m} น.` : `${Math.floor(m / 60)}ชม.${m % 60 ? `${m % 60}น.` : ''}`;
       return `
-        <button type="button" class="bed-tile bed-${b.gender} busy ${lvl}" data-open-id="${esc(occ.id)}" title="${b.label} · แตะเพื่อดูรายละเอียดหรือบันทึกออก">
-          <b><span>${b.label}</span><span class="bed-dur ${lvl}">${shortDur}</span></b>
+        <button type="button" class="bed-tile bed-${b.gender} busy ${lvl}" style="--bed-row:${b.num}" data-open-id="${esc(occ.id)}" title="${b.label} · แตะเพื่อดูรายละเอียดหรือบันทึกออก">
+          <b>${lblHtml}<span class="bed-dur ${lvl}">${shortDur}</span></b>
           <span class="bed-who">${esc(s?._short || occ.name)}</span>
           <i class="bed-bar" aria-hidden="true"><em style="width:${pct}%"></em></i>
         </button>`;
     }
     return `
-      <div class="bed-tile bed-${b.gender}">
-        <b><span>${b.label}</span><i class="dot"></i></b>
+      <div class="bed-tile bed-${b.gender}" style="--bed-row:${b.num}">
+        <b>${lblHtml}<i class="dot"></i></b>
         <span class="bed-who">ว่าง</span>
       </div>`;
   });
-  $('#bedOverview').innerHTML = tiles.join('');
+  $('#bedOverview').innerHTML = BED_COL_HEADERS + tiles.join('');
   $$('[data-open-id]', $('#bedOverview')).forEach((b) => {
     b.addEventListener('click', () => openDetailModal(b.dataset.openId));
   });
@@ -4434,9 +4438,9 @@ function openDetailModal(id, editMode = false) {
       const busy = busyBeds.has(b.label);
       const checked = rec.bed === b.label;
       return `
-        <label class="bed-opt bed-${b.gender} ${busy ? 'occupied' : ''}">
+        <label class="bed-opt bed-${b.gender} ${busy ? 'occupied' : ''}" style="--bed-row:${b.num}">
           <input type="radio" name="erBed" value="${b.label}" ${checked ? 'checked' : ''}>
-          <span>${b.label}<small>${busy ? 'ไม่ว่าง' : 'ว่าง'}</small></span>
+          <span><em class="bed-lbl-desk">${b.label}</em><em class="bed-lbl-mob">${b.num}</em><small>${busy ? 'ไม่ว่าง' : 'ว่าง'}</small></span>
         </label>`;
     });
 
@@ -4464,7 +4468,7 @@ function openDetailModal(id, editMode = false) {
 
         <fieldset id="erBedBox" class="reveal ${curTypes.has('นอนพัก') || rec.bed ? 'show' : ''}">
           <legend>เลือกเตียงนอนพัก</legend>
-          <div class="bed-picker">${bedHtml.join('')}</div>
+          <div class="bed-picker">${BED_COL_HEADERS + bedHtml.join('')}</div>
         </fieldset>
 
         <fieldset id="erMedBox" class="reveal ${curTypes.has('รับยา') || rec.medicine ? 'show' : ''}">
@@ -5515,50 +5519,123 @@ function updateEnrollUI() {
 }
 
 const KNOWN_PREFIXES = ['ว่าที่ ร.ต.', 'รอง ผอ.', 'นางสาว', 'เด็กชาย', 'เด็กหญิง', 'นาย', 'นาง', 'ครู', 'ผอ.'];
+const STUDENT_PREFIXES = ['นาย', 'นางสาว', 'เด็กชาย', 'เด็กหญิง'];
+const STAFF_PREFIXES = ['ครู', 'นาย', 'นางสาว', 'นาง', 'ว่าที่ ร.ต.', 'ผอ.', 'รอง ผอ.'];
+const STUDENT_ROOM_CHIPS = ['ม.1/', 'ม.2/', 'ม.3/', 'ม.4/', 'ม.5/', 'ม.6/'];
+const STAFF_DEPT_CHIPS = ['ครู / บุคลากร', 'ครู / วิทย์-คณิต', 'ครู / ภาษาไทย', 'ครู / ต่างประเทศ', 'ครู / สังคม', 'ฝ่ายบริหาร', 'เจ้าหน้าที่'];
+
 function splitName(fullName) {
   const txt = String(fullName || '').trim();
   for (const p of KNOWN_PREFIXES) {
     if (txt.startsWith(p)) {
       const rest = txt.slice(p.length).trim();
       const parts = rest.split(/\s+/);
-      return { prefix: p, first: parts[0] || '', last: parts.slice(1).join(' ') };
+      return { prefix: p, first: parts[0] || '', last: parts.slice(1).join(' '), body: rest };
     }
   }
   const parts = txt.split(/\s+/);
-  return { prefix: 'นาย', first: parts[0] || '', last: parts.slice(1).join(' ') };
+  return { prefix: '', first: parts[0] || '', last: parts.slice(1).join(' '), body: txt };
 }
 
-function nextAutoStaffCode() {
+function nextAutoPersonCode(isStaff) {
+  const pref = isStaff ? 'T' : 'S';
+  const rx = new RegExp(`^${pref}(\\d+)$`, 'i');
   let maxN = 0;
   for (const s of students) {
-    const m = String(s.code || '').match(/^T(\d+)$/i);
+    const m = String(s.code || '').match(rx);
     if (m) maxN = Math.max(maxN, Number(m[1]));
   }
   let n = maxN + 1;
-  while (byCode.has(`T${String(n).padStart(3, '0')}`)) n++;
-  return `T${String(n).padStart(3, '0')}`;
+  while (byCode.has(`${pref}${String(n).padStart(3, '0')}`)) n++;
+  return `${pref}${String(n).padStart(3, '0')}`;
+}
+
+function renderEnrollQuickChips(isStaff) {
+  const pList = isStaff ? STAFF_PREFIXES : STUDENT_PREFIXES;
+  let curP = $('#sfPrefix').value;
+  if (!pList.includes(curP)) {
+    curP = pList[0];
+    $('#sfPrefix').value = curP;
+  }
+  const pBox = $('#sfPrefixChips');
+  if (pBox) {
+    pBox.innerHTML = pList.map((p) => `<button type="button" class="${p === curP ? 'on' : ''}" data-pref="${esc(p)}">${esc(p)}</button>`).join('');
+    $$('[data-pref]', pBox).forEach((b) => b.addEventListener('click', () => {
+      $('#sfPrefix').value = b.dataset.pref;
+      $$('[data-pref]', pBox).forEach((x) => x.classList.toggle('on', x === b));
+      $('#sfFullName')?.focus();
+    }));
+  }
+
+  const rList = isStaff ? STAFF_DEPT_CHIPS : STUDENT_ROOM_CHIPS;
+  const rBox = $('#sfRoomChips');
+  if (rBox) {
+    const curRoom = $('#sfRoom').value.trim();
+    rBox.innerHTML = rList.map((rm) => {
+      const on = isStaff ? curRoom === rm : curRoom.startsWith(rm);
+      return `<button type="button" class="${on ? 'on' : ''}" data-rm="${esc(rm)}">${esc(rm)}</button>`;
+    }).join('');
+    $$('[data-rm]', rBox).forEach((b) => b.addEventListener('click', () => {
+      const val = b.dataset.rm;
+      $('#sfRoom').value = val;
+      $$('[data-rm]', rBox).forEach((x) => x.classList.toggle('on', x === b));
+      if (!isStaff) {
+        $('#sfRoom').focus();
+        try { $('#sfRoom').setSelectionRange(val.length, val.length); } catch {}
+      }
+    }));
+  }
 }
 
 function applyPersonCategoryUI(cat, isNew = false) {
   const isStaff = cat === 'staff';
-  if ($('#sfCodeLabel')) $('#sfCodeLabel').textContent = isStaff ? 'รหัสครู / บุคลากร (เว้นว่างสร้างอัตโนมัติ)' : 'เลขประจำตัวนักเรียน *';
-  $('#sfCode').required = !isStaff;
-  $('#sfCode').placeholder = isStaff ? 'เช่น T001 (เว้นว่างได้)' : 'เช่น 15999';
+  $('#sfCategory').value = isStaff ? 'staff' : 'student';
+  $$('#sfCatSeg button').forEach((b) => b.classList.toggle('active', b.dataset.cat === (isStaff ? 'staff' : 'student')));
+  if ($('#sfCodeLabel')) {
+    $('#sfCodeLabel').textContent = isStaff
+      ? 'รหัสครู / บุคลากร (เว้นว่างสร้างอัตโนมัติ)'
+      : 'เลขประจำตัวนักเรียน (เว้นว่างสร้างอัตโนมัติ)';
+  }
+  $('#sfCode').required = false;
+  $('#sfCode').placeholder = isStaff ? 'เช่น T001 (ไม่รู้เว้นว่างได้)' : 'เช่น 15999 (ไม่รู้เว้นว่างได้)';
   if ($('#sfRoomLabel')) $('#sfRoomLabel').textContent = isStaff ? 'ตำแหน่ง / กลุ่มสาระ *' : 'ชั้น / ห้อง *';
-  $('#sfRoom').placeholder = isStaff ? 'เช่น ครู / บุคลากร, ครู / กลุ่มสาระวิทย์' : 'เช่น ม.5/2 หรือ ม.6/1';
+  $('#sfRoom').placeholder = isStaff ? 'เลือกกลุ่มงานด้านบน หรือพิมพ์เอง' : 'แตะระดับชั้นด้านบนแล้วพิมพ์เลขห้อง เช่น ม.1/5';
   $('#sfNoField')?.classList.toggle('hidden', isStaff);
   $('#sfAdvisorField')?.classList.toggle('hidden', isStaff);
   if ($('#sfPhoneLabel')) $('#sfPhoneLabel').textContent = isStaff ? 'เบอร์ติดต่อส่วนตัว / ฉุกเฉิน' : 'เบอร์ติดต่อผู้ปกครอง / ฉุกเฉิน';
   if (isNew) {
     $('#studentModalTitle').textContent = isStaff ? 'เพิ่มครู / บุคลากรใหม่' : 'เพิ่มนักเรียนใหม่';
     if (isStaff && !$('#sfRoom').value.trim()) $('#sfRoom').value = STAFF_CATEGORY;
-    if (!isStaff && $('#sfRoom').value.trim() === STAFF_CATEGORY) $('#sfRoom').value = '';
-    if (isStaff && ($('#sfPrefix').value === 'เด็กชาย' || $('#sfPrefix').value === 'เด็กหญิง')) $('#sfPrefix').value = 'ครู';
+    if (!isStaff && isStaffRoom($('#sfRoom').value)) $('#sfRoom').value = '';
+    if (isStaff && (!$('#sfFullName').value.trim() || $('#sfPrefix').value === 'เด็กชาย' || $('#sfPrefix').value === 'เด็กหญิง')) $('#sfPrefix').value = 'ครู';
+    if (!isStaff && !STUDENT_PREFIXES.includes($('#sfPrefix').value)) $('#sfPrefix').value = 'นาย';
   }
+  renderEnrollQuickChips(isStaff);
 }
-$('#sfCategory')?.addEventListener('change', () => applyPersonCategoryUI($('#sfCategory').value, !enrollEditingCode));
+$$('#sfCatSeg button').forEach((b) => b.addEventListener('click', () => {
+  applyPersonCategoryUI(b.dataset.cat, !enrollEditingCode);
+}));
 
-function openStudentModal(code, defaultCat = 'student') {
+// Smart full-name paste/typing: auto-detect Thai prefix (including shorthands ด.ช., ด.ญ., น.ส.)
+const PREFIX_ALIASES = [['ด.ช.', 'เด็กชาย'], ['ด.ญ.', 'เด็กหญิง'], ['น.ส.', 'นางสาว'], ['อ.', 'ครู']];
+$('#sfFullName')?.addEventListener('input', () => {
+  const val = $('#sfFullName').value;
+  const candidates = [...PREFIX_ALIASES, ...KNOWN_PREFIXES.map((p) => [p, p])];
+  for (const [raw, canonical] of candidates) {
+    if (val.startsWith(raw) && val.length > raw.length + 1) {
+      const rest = val.slice(raw.length).replace(/^\s+/, '');
+      if (rest) {
+        $('#sfPrefix').value = canonical;
+        $('#sfFullName').value = rest;
+        const isStaff = $('#sfCategory').value === 'staff';
+        renderEnrollQuickChips(isStaff);
+      }
+      break;
+    }
+  }
+});
+
+function openStudentModal(code, defaultCat = 'student', presetRoom = '') {
   stopEnrollCamera();
   enrollEditingCode = code;
   const s = code ? byCode.get(code) : null;
@@ -5570,43 +5647,46 @@ function openStudentModal(code, defaultCat = 'student') {
 
   if (s) {
     const nm = splitName(s.name);
-    if ($('#sfCategory')) $('#sfCategory').value = isStaff ? 'staff' : 'student';
+    $('#sfCategory').value = isStaff ? 'staff' : 'student';
     $('#sfCode').value = s.code;
     $('#sfCode').readOnly = true;
-    $('#sfPrefix').value = KNOWN_PREFIXES.includes(nm.prefix) ? nm.prefix : 'นาย';
-    $('#sfFirst').value = nm.first;
-    $('#sfLast').value = nm.last;
+    $('#sfPrefix').value = KNOWN_PREFIXES.includes(nm.prefix) ? nm.prefix : (isStaff ? 'ครู' : 'นาย');
+    $('#sfFullName').value = nm.body || `${nm.first} ${nm.last}`.trim();
     $('#sfRoom').value = s.room;
     $('#sfNo').value = s.no || '';
     $('#sfAdvisor').value = s.advisor || '';
     $('#sfAllergy').value = s.allergy || '';
     $('#sfChronic').value = s.chronic || '';
     $('#sfPhone').value = s.phone || '';
+    const hasMore = Boolean(s.no || s.advisor || s.allergy || s.chronic || s.phone);
+    if ($('#sfMoreDetails')) $('#sfMoreDetails').open = hasMore;
     enrollDescriptors = filterValid512(s.d);
     enrollWideDescriptors = filterValid512(s.w);
     enrollUpperDescriptors = filterValid512(s.u);
     enrollGeo = s.g ? [...s.g] : null;
     enrollPhotoData = s.photo || '';
     $('#btnDeleteStudent').classList.remove('hidden');
+    $('#btnSaveAddNext')?.classList.add('hidden');
   } else {
     $('#studentForm').reset();
-    if ($('#sfCategory')) $('#sfCategory').value = isStaff ? 'staff' : 'student';
+    $('#sfCategory').value = isStaff ? 'staff' : 'student';
     $('#sfCode').readOnly = false;
-    if (isStaff) {
-      $('#sfPrefix').value = 'ครู';
-      $('#sfRoom').value = STAFF_CATEGORY;
-    }
+    $('#sfPrefix').value = isStaff ? 'ครู' : 'นาย';
+    $('#sfRoom').value = presetRoom || (isStaff ? STAFF_CATEGORY : '');
+    if ($('#sfMoreDetails')) $('#sfMoreDetails').open = false;
     enrollDescriptors = [];
     enrollWideDescriptors = [];
     enrollUpperDescriptors = [];
     enrollGeo = null;
     enrollPhotoData = '';
     $('#btnDeleteStudent').classList.add('hidden');
+    $('#btnSaveAddNext')?.classList.remove('hidden');
   }
 
   applyPersonCategoryUI(isStaff ? 'staff' : 'student', !s);
   updateEnrollUI();
-  stDlg.showModal();
+  if (!stDlg.open) stDlg.showModal();
+  if (!s) setTimeout(() => $('#sfFullName')?.focus(), 40);
 }
 
 function closeStudentModal() {
@@ -5762,18 +5842,16 @@ $('#btnEnrollClearFaces').addEventListener('click', () => {
   $('#enrollMsg').textContent = 'ล้างตัวอย่างใบหน้าแล้ว';
 });
 
-$('#studentForm').addEventListener('submit', (e) => {
-  e.preventDefault();
+function savePersonFromModal(addNext = false) {
   const isStaff = $('#sfCategory')?.value === 'staff';
   let code = $('#sfCode').value.trim();
-  const first = $('#sfFirst').value.trim();
-  const last = $('#sfLast').value.trim();
+  const rawName = $('#sfFullName').value.trim().replace(/\s+/g, ' ');
   let room = $('#sfRoom').value.trim();
-  if (isStaff && !code) code = nextAutoStaffCode();
+  if (!code) code = nextAutoPersonCode(isStaff);
   if (isStaff && !room) room = STAFF_CATEGORY;
   if (isStaff && !isStaffRoom(room)) room = `ครู / ${room}`;
-  if (!code || !first || !last || !room) {
-    toast('กรุณากรอกรหัส ชื่อ นามสกุล และชั้นเรียน/ตำแหน่งให้ครบ', 'bad');
+  if (!rawName || !room) {
+    toast('กรุณากรอกชื่อ-นามสกุล และชั้นเรียน/ตำแหน่งให้ครบ', 'bad');
     return;
   }
   if (!enrollEditingCode && byCode.has(code)) {
@@ -5782,11 +5860,13 @@ $('#studentForm').addEventListener('submit', (e) => {
   }
 
   const pref = $('#sfPrefix').value;
-  const fullName = `${pref}${pref.endsWith('.') ? ' ' : ''}${first} ${last}`.trim();
+  const hasPref = KNOWN_PREFIXES.some((p) => rawName.startsWith(p));
+  const fullName = hasPref ? rawName : `${pref}${pref.endsWith('.') ? ' ' : ''}${rawName}`.trim();
+  const finalRoom = isStaff ? room : normalizeRoom(room);
   const record = {
     code,
     name: fullName,
-    room: isStaff ? room : normalizeRoom(room),
+    room: finalRoom,
     no: isStaff ? '' : ($('#sfNo').value ? Number($('#sfNo').value) : ''),
     advisor: isStaff ? '' : $('#sfAdvisor').value.trim(),
     allergy: $('#sfAllergy').value.trim(),
@@ -5805,10 +5885,22 @@ $('#studentForm').addEventListener('submit', (e) => {
   setCustomStudents(custom);
   rebuildStudentIndex();
   enqueue({ action: 'upsertStudent', ...record });
-  closeStudentModal();
   renderAdminStudents();
-  toast(`บันทึกข้อมูล ${record.name} เรียบร้อย พร้อมใช้สแกนทันที`, 'ok');
+  toast(`บันทึกข้อมูล ${record.name} (${code}) เรียบร้อย พร้อมใช้สแกนทันที`, 'ok');
+
+  if (addNext) {
+    const keepCat = isStaff ? 'staff' : 'student';
+    openStudentModal(null, keepCat, finalRoom);
+  } else {
+    closeStudentModal();
+  }
+}
+
+$('#studentForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  savePersonFromModal(false);
 });
+$('#btnSaveAddNext')?.addEventListener('click', () => savePersonFromModal(true));
 
 $('#btnDeleteStudent').addEventListener('click', () => {
   if (!enrollEditingCode) return;

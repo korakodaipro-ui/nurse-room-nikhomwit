@@ -1906,11 +1906,115 @@ body.role-student #studentRolePill { display: inline-flex !important; }
 .qr-url-row { display: flex; gap: 8px; align-items: center; }
 .qr-url-row input { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 
-/* ===== Live Bed Progress Tiles (v39/v40 เตียงชาย 1-3 / เตียงหญิง 1-3) ===== */
+/* ===== Live Bed Progress Tiles (v39-v42: Desktop 3x2 / Mobile-only Male|Female columns) ===== */
 .bed-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-@media (max-width: 420px) {
-  .bed-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.bed-col-head { display: none; }
+.bed-lbl-desk { font-style: normal; }
+.bed-lbl-mob { display: none; font-style: normal; }
+@media (max-width: 767px) {
+  .bed-strip, .bed-picker {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px 10px;
+  }
+  .bed-col-head {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    font-weight: 800;
+    padding: 5px 10px;
+    border-radius: 10px;
+    letter-spacing: .01em;
+    grid-row: 1;
+  }
+  .bed-col-head.male {
+    grid-column: 1;
+    background: #eff6ff;
+    color: #0369a1;
+    border: 1px solid rgba(2, 132, 199, .22);
+  }
+  .bed-col-head.female {
+    grid-column: 2;
+    background: #fff1f2;
+    color: #be123c;
+    border: 1px solid rgba(225, 29, 72, .22);
+  }
+  .bed-tile.bed-male, .bed-opt.bed-male {
+    grid-column: 1;
+    grid-row: calc(var(--bed-row, 1) + 1);
+  }
+  .bed-tile.bed-female, .bed-opt.bed-female {
+    grid-column: 2;
+    grid-row: calc(var(--bed-row, 1) + 1);
+  }
+  .bed-lbl-desk { display: none; }
+  .bed-lbl-mob { display: inline; font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; }
 }
+
+/* ===== Quick Add Student / Teacher Modal (v42) ===== */
+.cat-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, .05);
+  border: 1px solid var(--line);
+  margin-bottom: 10px;
+}
+.cat-seg button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 14px;
+  font-weight: 700;
+  transition: background .16s, color .16s, box-shadow .16s;
+}
+.cat-seg button .ic { width: 16px; height: 16px; }
+.cat-seg button.active {
+  background: var(--surface);
+  color: var(--pri);
+  box-shadow: var(--sh-1);
+}
+.quick-form { display: grid; gap: 2px; }
+.sm-chips { margin-bottom: 6px; gap: 5px; }
+.sm-chips button { min-height: 30px; padding: 3px 10px; font-size: 12.5px; }
+.more-details {
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.more-details summary {
+  padding: 10px 13px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.more-details summary::-webkit-details-marker { display: none; }
+.more-details summary::after {
+  content: '+';
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--pri);
+  line-height: 1;
+}
+.more-details[open] summary::after { content: '−'; }
+.more-details[open] summary { border-bottom: 1px solid var(--line); }
+.more-body { padding: 4px 13px 14px; }
+
 .bed-tile {
   position: relative;
   overflow: hidden;
@@ -1918,6 +2022,7 @@ body.role-student #studentRolePill { display: inline-flex !important; }
   flex-direction: column;
   align-items: stretch;
   gap: 3px;
+  margin: 0;
   width: 100%;
   min-width: 0;
   color: var(--ink);
@@ -1929,9 +2034,10 @@ body.role-student #studentRolePill { display: inline-flex !important; }
 .bed-opt.bed-male input:checked + span { border-color: #0284c7; background: #f0f9ff; color: #075985; }
 .bed-opt.bed-female input:checked + span { border-color: #e11d48; background: #fff1f2; color: #9f1239; }
 .bed-tile b { gap: 4px; white-space: nowrap; min-width: 0; }
-.bed-tile b > span:first-child { color: var(--ink); font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.bed-tile b > span:first-child, .bed-tile b > .bed-lbl-mob { color: var(--ink); font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .bed-tile .bed-who { display: block; width: 100%; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bed-dur {
+  margin: 0;
   font-size: 10.5px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;

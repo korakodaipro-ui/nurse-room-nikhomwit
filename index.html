@@ -18,7 +18,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=41">
+<link rel="stylesheet" href="style.css?v=42">
 <script>
 try {
   var _s = JSON.parse(localStorage.getItem('nr_session') || 'null');
@@ -611,48 +611,53 @@ try {
         </div>
       </div>
 
-      <div class="grid-form">
-        <label class="field span2"><span class="field-label">หมวดหมู่บุคคล</span>
-          <select id="sfCategory" class="input">
-            <option value="student">นักเรียน</option>
-            <option value="staff">ครู / บุคลากร</option>
-          </select></label>
-        <label class="field"><span class="field-label" id="sfCodeLabel">เลขประจำตัวนักเรียน *</span>
-          <input id="sfCode" class="input" required placeholder="เช่น 15999"></label>
-        <label class="field"><span class="field-label">คำนำหน้า</span>
-          <select id="sfPrefix" class="input">
-            <option value="นาย">นาย</option>
-            <option value="นางสาว">นางสาว</option>
-            <option value="นาง">นาง</option>
-            <option value="ครู">ครู</option>
-            <option value="ว่าที่ ร.ต.">ว่าที่ ร.ต.</option>
-            <option value="ผอ.">ผอ.</option>
-            <option value="รอง ผอ.">รอง ผอ.</option>
-            <option value="เด็กชาย">เด็กชาย</option>
-            <option value="เด็กหญิง">เด็กหญิง</option>
-          </select></label>
-        <label class="field"><span class="field-label">ชื่อ *</span>
-          <input id="sfFirst" class="input" required placeholder="ชื่อจริง"></label>
-        <label class="field"><span class="field-label">นามสกุล *</span>
-          <input id="sfLast" class="input" required placeholder="นามสกุล"></label>
-        <label class="field"><span class="field-label" id="sfRoomLabel">ชั้น / ห้อง *</span>
-          <input id="sfRoom" class="input" required placeholder="เช่น ม.5/2 หรือ ม.6/1"></label>
-        <label class="field" id="sfNoField"><span class="field-label">เลขที่</span>
-          <input id="sfNo" class="input" type="number" min="1" max="99" placeholder="เช่น 12"></label>
-        <label class="field span2" id="sfAdvisorField"><span class="field-label">ครูที่ปรึกษา</span>
-          <input id="sfAdvisor" class="input" placeholder="ชื่อครูที่ปรึกษา (ถ้ามี)"></label>
-        <label class="field"><span class="field-label">ประวัติแพ้ยา / แพ้อาหาร</span>
-          <input id="sfAllergy" class="input" placeholder="เช่น แพ้เพนิซิลลิน (เว้นว่างถ้าไม่มี)"></label>
-        <label class="field"><span class="field-label">โรคประจำตัว</span>
-          <input id="sfChronic" class="input" placeholder="เช่น หอบหืด ภูมิแพ้"></label>
-        <label class="field span2"><span class="field-label" id="sfPhoneLabel">เบอร์ติดต่อผู้ปกครอง / ฉุกเฉิน</span>
-          <input id="sfPhone" class="input" type="tel" placeholder="เช่น 08x-xxx-xxxx"></label>
+      <input type="hidden" id="sfCategory" value="student">
+      <input type="hidden" id="sfPrefix" value="นาย">
+      <div class="cat-seg" id="sfCatSeg" role="group" aria-label="หมวดหมู่บุคคล">
+        <button type="button" class="active" data-cat="student"><svg class="ic"><use href="#i-users"/></svg>นักเรียน</button>
+        <button type="button" data-cat="staff"><svg class="ic"><use href="#i-user"/></svg>ครู / บุคลากร</button>
+      </div>
+
+      <div class="quick-form">
+        <div class="field">
+          <span class="field-label">คำนำหน้า · ชื่อ - นามสกุล *</span>
+          <div class="chips sm-chips" id="sfPrefixChips"></div>
+          <input id="sfFullName" class="input" required autocomplete="off" placeholder="พิมพ์ชื่อและนามสกุล เช่น สมชาย ใจดี">
+        </div>
+
+        <div class="field">
+          <span class="field-label" id="sfRoomLabel">ชั้น / ห้อง *</span>
+          <div class="chips sm-chips" id="sfRoomChips"></div>
+          <input id="sfRoom" class="input" required autocomplete="off" placeholder="แตะระดับชั้นด้านบนแล้วพิมพ์เลขห้อง เช่น ม.1/5">
+        </div>
+
+        <label class="field">
+          <span class="field-label" id="sfCodeLabel">เลขประจำตัว (เว้นว่างเพื่อสร้างรหัสอัตโนมัติ)</span>
+          <input id="sfCode" class="input" autocomplete="off" placeholder="เช่น 15999 (ไม่รู้เว้นว่างได้)">
+        </label>
+
+        <details id="sfMoreDetails" class="more-details">
+          <summary>ข้อมูลเพิ่มเติม (เลขที่ / แพ้ยา / โรคประจำตัว / เบอร์โทร)</summary>
+          <div class="grid-form more-body">
+            <label class="field" id="sfNoField"><span class="field-label">เลขที่</span>
+              <input id="sfNo" class="input" type="number" min="1" max="99" placeholder="เช่น 12"></label>
+            <label class="field" id="sfAdvisorField"><span class="field-label">ครูที่ปรึกษา</span>
+              <input id="sfAdvisor" class="input" placeholder="ชื่อครูที่ปรึกษา (ถ้ามี)"></label>
+            <label class="field"><span class="field-label">ประวัติแพ้ยา / แพ้อาหาร</span>
+              <input id="sfAllergy" class="input" placeholder="เช่น แพ้เพนิซิลลิน"></label>
+            <label class="field"><span class="field-label">โรคประจำตัว</span>
+              <input id="sfChronic" class="input" placeholder="เช่น หอบหืด ภูมิแพ้"></label>
+            <label class="field span2"><span class="field-label" id="sfPhoneLabel">เบอร์ติดต่อผู้ปกครอง / ฉุกเฉิน</span>
+              <input id="sfPhone" class="input" type="tel" placeholder="เช่น 08x-xxx-xxxx"></label>
+          </div>
+        </details>
       </div>
 
       <div class="dlg-foot">
         <button class="btn ghost danger hidden" type="button" id="btnDeleteStudent"><svg class="ic"><use href="#i-trash"/></svg>ลบรายชื่อ</button>
         <div class="row-btns" style="margin:0">
           <button class="btn" type="button" id="btnCancelStudent">ยกเลิก</button>
+          <button class="btn" type="button" id="btnSaveAddNext"><svg class="ic"><use href="#i-plus"/></svg>บันทึกและเพิ่มต่อ</button>
           <button class="btn primary" type="submit" id="btnSaveStudent"><svg class="ic"><use href="#i-save"/></svg>บันทึกข้อมูล</button>
         </div>
       </div>
@@ -763,6 +768,6 @@ try {
 
 <div id="toast" class="toast" role="status" aria-live="polite"><svg class="ic"><use href="#i-check"/></svg><span></span></div>
 
-<script type="module" src="app.js?v=41"></script>
+<script type="module" src="app.js?v=42"></script>
 </body>
 </html>
