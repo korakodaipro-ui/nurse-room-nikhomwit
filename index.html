@@ -18,7 +18,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=38">
+<link rel="stylesheet" href="style.css?v=39">
 <script>
 try {
   var _s = JSON.parse(localStorage.getItem('nr_session') || 'null');
@@ -116,6 +116,7 @@ try {
 
     <!-- เมนูสลับโหมดบนจอใหญ่ (เฉพาะคุณครู/เจ้าหน้าที่) -->
     <nav class="desk-nav" aria-label="สลับมุมมองหลัก">
+      <span class="nav-slider" id="deskSlider" aria-hidden="true"></span>
       <button class="desk-tab active" data-desk="home" type="button"><svg class="ic"><use href="#i-scan"/></svg>หน้าสแกน</button>
       <button class="desk-tab" data-desk="history" type="button"><svg class="ic"><use href="#i-list"/></svg>ประวัติและรายละเอียด</button>
       <button class="desk-tab" data-desk="admin" type="button"><svg class="ic"><use href="#i-shield"/></svg>แอดมิน</button>
@@ -167,6 +168,7 @@ try {
       <div class="search" id="searchWrap">
         <span class="input-icon"><svg class="ic"><use href="#i-search"/></svg>
           <input id="search" type="search" enterkeyhint="search" autocomplete="off" placeholder="ค้นหาชื่อ เลขประจำตัว หรือห้องเรียน">
+          <button class="cmd-kbd" id="btnCmdHint" type="button" title="เปิดค้นหาด่วน (Ctrl+K)">Ctrl K</button>
           <button class="search-clear hidden" id="btnSearchClear" type="button" aria-label="ล้างคำค้น"><svg class="ic"><use href="#i-x"/></svg></button></span>
         <div id="searchResults" class="search-results hidden" role="listbox"></div>
       </div>
@@ -560,6 +562,7 @@ try {
 
   <!-- แถบเมนูล่าง (มือถือ) -->
   <nav class="tabbar" aria-label="เมนูหลัก">
+    <span class="tab-slider" id="tabSlider" aria-hidden="true"></span>
     <button class="tab active" data-tab="scan" type="button"><svg class="ic"><use href="#i-scan"/></svg><span>สแกน</span></button>
     <button class="tab" data-tab="rest" type="button"><svg class="ic"><use href="#i-clock"/></svg><span>ในห้อง</span><b class="tab-badge hidden" id="tabRestBadge">0</b></button>
     <button class="tab" data-tab="history" type="button"><svg class="ic"><use href="#i-list"/></svg><span>ประวัติ</span><b class="tab-badge muted-badge hidden" id="tabTodayBadge">0</b></button>
@@ -709,8 +712,46 @@ try {
   </div>
 </dialog>
 
+<!-- โมดัลค้นหาด่วน (Command Palette Ctrl+K) -->
+<dialog id="cmdModal" class="cmd-dlg" aria-label="ค้นหาด่วนและคำสั่ง">
+  <div class="cmd-box">
+    <div class="cmd-head">
+      <svg class="ic"><use href="#i-search"/></svg>
+      <input id="cmdInput" type="search" autocomplete="off" placeholder="พิมพ์ชื่อ เลขประจำตัว ห้อง หรือเลือกคำสั่งด่วน…">
+      <kbd class="cmd-esc" id="btnCloseCmd">ESC</kbd>
+    </div>
+    <div id="cmdList" class="cmd-list" role="listbox"></div>
+    <div class="cmd-foot">
+      <span><kbd>↑</kbd><kbd>↓</kbd> เลือก</span>
+      <span><kbd>Enter</kbd> ยืนยัน</span>
+      <span><kbd>Esc</kbd> ปิด</span>
+    </div>
+  </div>
+</dialog>
+
+<!-- การ์ดยืนยันสแกนติด / บันทึกเข้า-ออกสำเร็จ -->
+<div id="successOverlay" class="success-overlay hidden" role="status" aria-live="polite">
+  <div class="success-card">
+    <div class="success-ring" id="successRing">
+      <svg viewBox="0 0 52 52" aria-hidden="true">
+        <circle class="s-circle" cx="26" cy="26" r="23"/>
+        <path class="s-check" d="M15 27l7 7 15-15"/>
+      </svg>
+    </div>
+    <div class="success-student">
+      <img id="successPhoto" alt="" width="56" height="56">
+      <div class="success-info">
+        <div id="successTitle" class="success-title">บันทึกสำเร็จ</div>
+        <div id="successName" class="success-name"></div>
+        <div id="successMeta" class="success-meta"></div>
+      </div>
+    </div>
+    <div id="successBadge" class="success-badge"></div>
+  </div>
+</div>
+
 <div id="toast" class="toast" role="status" aria-live="polite"><svg class="ic"><use href="#i-check"/></svg><span></span></div>
 
-<script type="module" src="app.js?v=38"></script>
+<script type="module" src="app.js?v=39"></script>
 </body>
 </html>

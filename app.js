@@ -1273,6 +1273,7 @@ function switchMobileTab(tab) {
   activeTab = tab;
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   $$('.view').forEach((v) => v.classList.toggle('active', v.dataset.view === tab));
+  updateNavSliders();
   if (tab !== 'scan') clearOverlay();
   if (tab === 'history') renderHistory();
   if (tab === 'admin' && adminSession) renderAdminView();
@@ -1284,6 +1285,7 @@ function switchDeskMode(mode) {
   deskMode = mode;
   $('#mainLayout').dataset.deskMode = mode;
   $$('.desk-tab').forEach((b) => b.classList.toggle('active', b.dataset.desk === mode));
+  updateNavSliders();
   $('#historyHeading').textContent = mode === 'home' ? 'รายการวันนี้ล่าสุด' : 'ประวัติและรายละเอียดเข้า-ออก';
   if (mode !== 'home') clearOverlay();
   if (mode === 'history' || mode === 'home') renderHistory();
@@ -1367,6 +1369,7 @@ async function startApp() {
 
   // Priority #2: defer off-screen lists, chips, clock, and Sheets sync so camera stream starts with zero main-thread lag
   setTimeout(() => {
+    updateNavSliders();
     renderDynamicChips();
     updateStaffChip();
     tick();
@@ -3609,7 +3612,16 @@ $('#btnStudentCheckin').addEventListener('click', () => {
 
   enqueue(rec);
   feedback(true);
-  toast(`บันทึกเข้าห้องพยาบาล ${locked._short || locked.name} (ลำดับที่ ${seq || 1} ของวันนี้) · กรุณาติดต่อพี่พยาบาล/ยุวอาสา`, 'ok');
+  const stSnap = locked;
+  showSuccessCard({
+    photo: stSnap.photo,
+    name: stSnap.name,
+    meta: `${stSnap.room} · เวลา ${rec.timeIn} น.`,
+    title: 'เข้าห้องพยาบาลเรียบร้อย',
+    badge: `ลำดับที่ ${seq || 1} ของวันนี้`,
+    mode: 'in',
+  });
+  toast(`บันทึกเข้าห้องพยาบาล ${stSnap._short || stSnap.name} (ลำดับที่ ${seq || 1} ของวันนี้) · กรุณาติดต่อพี่พยาบาล/ยุวอาสา`, 'ok');
   clearStudent(8500);
   renderRest();
   renderHistory();
@@ -3863,7 +3875,16 @@ $('#recForm').addEventListener('submit', (e) => {
   const seq = getVisitSeq(rec.id, recs);
 
   enqueue(rec);
-  toast(`บันทึกเข้าห้องพยาบาล ${locked._short || locked.name} (ลำดับที่ ${seq || 1} ของวันนี้)`, 'ok');
+  const stSnap = locked;
+  showSuccessCard({
+    photo: stSnap.photo,
+    name: stSnap.name,
+    meta: `${stSnap.room}${rec.bed ? ` · ${rec.bed}` : ''} · ${rec.type}`,
+    title: 'บันทึกเข้าห้องพยาบาลแล้ว',
+    badge: `ลำดับที่ ${seq || 1} ของวันนี้`,
+    mode: 'in',
+  });
+  toast(`บันทึกเข้าห้องพยาบาล ${stSnap._short || stSnap.name} (ลำดับที่ ${seq || 1} ของวันนี้)`, 'ok');
   clearStudent(8500);
   renderRest();
   renderHistory();
@@ -3904,8 +3925,18 @@ function checkout(id, exitStatus = '', exitNote = '') {
 
   enqueue({ action: 'checkout', id, timeOut: tOut, duration: dur, exitStatus: finalExitStatus, note: exitNote });
   feedback(true);
-  toast(`บันทึกออก ${(r || rec).name} (${fmtDur(dur)})`, 'ok');
-  if (locked && locked.code === (r || rec).code) clearStudent(8500);
+  const entry = r || rec;
+  const stObj = byCode.get(entry.code);
+  showSuccessCard({
+    photo: stObj?.photo,
+    name: entry.name,
+    meta: `${entry.room || ''} · ออกเวลา ${tOut} น.`,
+    title: 'บันทึกออกจากห้องพยาบาลแล้ว',
+    badge: `อยู่ในห้อง ${fmtDur(dur)}`,
+    mode: 'out',
+  });
+  toast(`บันทึกออก ${entry.name} (${fmtDur(dur)})`, 'ok');
+  if (locked && locked.code === entry.code) clearStudent(8500);
   renderRest();
   renderHistory();
 }
@@ -3929,7 +3960,7 @@ function renderRest() {
   tabBadge.textContent = list.length;
   tabBadge.classList.toggle('hidden', list.length === 0);
 
-  // Bed overview strip
+  // Bed overview strip (with live elapsed duration & color-coded progress bar)
   const byBed = new Map();
   for (const r of list) if (r.bed) byBed.set(r.bed, r);
   const tiles = [];
@@ -3938,16 +3969,21 @@ function renderRest() {
     const occ = byBed.get(label);
     if (occ) {
       const s = byCode.get(occ.code);
+      const m = mins(occ.startMs);
+      const lvl = m >= 60 ? 'long' : m >= 30 ? 'warn' : 'ok';
+      const pct = Math.min(100, Math.max(10, Math.round((m / 60) * 100)));
+      const shortDur = m < 60 ? `${m} น.` : `${Math.floor(m / 60)}ชม.${m % 60 ? `${m % 60}น.` : ''}`;
       tiles.push(`
-        <button type="button" class="bed-tile busy" data-open-id="${esc(occ.id)}">
-          <b>${label}<i class="dot"></i></b>
-          <span>${esc(s?._short || occ.name)}</span>
+        <button type="button" class="bed-tile busy ${lvl}" data-open-id="${esc(occ.id)}" title="แตะเพื่อดูรายละเอียดหรือบันทึกออก">
+          <b><span>${label}</span><span class="bed-dur ${lvl}">${shortDur}</span></b>
+          <span class="bed-who">${esc(s?._short || occ.name)}</span>
+          <i class="bed-bar" aria-hidden="true"><em style="width:${pct}%"></em></i>
         </button>`);
     } else {
       tiles.push(`
         <div class="bed-tile">
-          <b>${label}<i class="dot"></i></b>
-          <span>ว่าง</span>
+          <b><span>${label}</span><i class="dot"></i></b>
+          <span class="bed-who">ว่าง</span>
         </div>`);
     }
   }
@@ -3958,6 +3994,10 @@ function renderRest() {
 
   const box = $('#restList');
   if (!list.length) {
+    if (initialSyncing) {
+      box.innerHTML = renderSkeletonCards(2);
+      return;
+    }
     box.innerHTML = '<div class="empty"><svg class="ic"><use href="#i-clock"/></svg><span>ไม่มีนักเรียนอยู่ในห้องพยาบาลขณะนี้</span></div>';
     return;
   }
@@ -4050,6 +4090,10 @@ function renderAnalytics(list) {
   const symMap = new Map();
   const medMap = new Map();
   const supMap = new Map();
+  const hourBuckets = new Map();
+  for (let h = 7; h <= 16; h++) hourBuckets.set(h, 0);
+  const gradeCounts = { 'ม.1': 0, 'ม.4': 0, 'ม.6': 0, 'อื่นๆ': 0 };
+
   for (const r of list) {
     for (const s of String(r.symptom || '').split(',').map((x) => x.trim()).filter(Boolean)) {
       symMap.set(s, (symMap.get(s) || 0) + 1);
@@ -4060,7 +4104,80 @@ function renderAnalytics(list) {
     for (const p of String(r.supplies || '').split(',').map((x) => x.trim()).filter(Boolean)) {
       supMap.set(p, (supMap.get(p) || 0) + 1);
     }
+    const hm = String(normalizeTime(r.timeIn) || '').match(/^(\d{2}):/);
+    if (hm) {
+      const hr = Math.max(7, Math.min(16, Number(hm[1])));
+      hourBuckets.set(hr, (hourBuckets.get(hr) || 0) + 1);
+    }
+    const rm = String(r.room || '');
+    if (rm.startsWith('ม.1')) gradeCounts['ม.1']++;
+    else if (rm.startsWith('ม.4')) gradeCounts['ม.4']++;
+    else if (rm.startsWith('ม.6')) gradeCounts['ม.6']++;
+    else gradeCounts['อื่นๆ']++;
   }
+
+  // 1) Hourly column chart (07:00 - 16:00)
+  const hrVals = [...hourBuckets.entries()];
+  const maxHr = Math.max(1, ...hrVals.map(([, v]) => v));
+  const hourlyHtml = `
+    <div class="insight-card">
+      <h4>ช่วงเวลาที่เข้าห้องพยาบาล (รายชั่วโมง)</h4>
+      ${list.length ? `
+        <div class="hr-chart" role="img" aria-label="กราฟจำนวนนักเรียนตามช่วงเวลา">
+          ${hrVals.map(([h, v]) => {
+            const pct = v ? Math.max(12, Math.round((v / maxHr) * 100)) : 4;
+            const peak = v > 0 && v === maxHr;
+            return `<div class="hr-col ${peak ? 'peak' : ''}" title="${String(h).padStart(2, '0')}:00 น. · ${v} คน">
+              <span class="hr-val">${v || ''}</span>
+              <div class="hr-bar-wrap"><div class="hr-bar" style="height:${pct}%"></div></div>
+              <span class="hr-lbl">${String(h).padStart(2, '0')}</span>
+            </div>`;
+          }).join('')}
+        </div>` : '<p class="muted sm">ยังไม่มีข้อมูล</p>'}
+    </div>`;
+
+  // 2) Grade breakdown pure-SVG Donut chart
+  const gradePalette = [
+    ['ม.1', '#0f766e'],
+    ['ม.4', '#0284c7'],
+    ['ม.6', '#4f46e5'],
+    ['อื่นๆ', '#94a3b8'],
+  ];
+  const totalG = list.length || 0;
+  const r = 34;
+  const circ = 2 * Math.PI * r;
+  let offset = 0;
+  const segs = gradePalette
+    .filter(([k]) => gradeCounts[k] > 0)
+    .map(([k, color]) => {
+      const val = gradeCounts[k];
+      const len = (val / Math.max(1, totalG)) * circ;
+      const dash = `${len.toFixed(2)} ${(circ - len).toFixed(2)}`;
+      const seg = `<circle cx="44" cy="44" r="${r}" fill="none" stroke="${color}" stroke-width="11" stroke-dasharray="${dash}" stroke-dashoffset="${(-offset).toFixed(2)}" stroke-linecap="butt"/>`;
+      offset += len;
+      return seg;
+    }).join('');
+  const gradeHtml = `
+    <div class="insight-card">
+      <h4>สัดส่วนตามระดับชั้น</h4>
+      ${totalG ? `
+        <div class="donut-wrap">
+          <svg class="donut-svg" viewBox="0 0 88 88" aria-label="สัดส่วนระดับชั้น">
+            <circle cx="44" cy="44" r="${r}" fill="none" stroke="rgba(15,23,42,.07)" stroke-width="11"/>
+            <g transform="rotate(-90 44 44)">${segs}</g>
+            <text x="44" y="42" text-anchor="middle" class="donut-num">${totalG}</text>
+            <text x="44" y="54" text-anchor="middle" class="donut-sub">รายการ</text>
+          </svg>
+          <div class="donut-legend">
+            ${gradePalette.filter(([k]) => gradeCounts[k] > 0).map(([k, color]) => {
+              const v = gradeCounts[k];
+              const p = Math.round((v / totalG) * 100);
+              return `<div class="dl-row"><i style="background:${color}"></i><span>${k}</span><b>${v} (${p}%)</b></div>`;
+            }).join('')}
+          </div>
+        </div>` : '<p class="muted sm">ยังไม่มีข้อมูล</p>'}
+    </div>`;
+
   const renderBars = (title, map) => {
     const top = [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
     if (!top.length) return `<div class="bar-group"><h4>${title}</h4><p class="muted sm">ยังไม่มีข้อมูล</p></div>`;
@@ -4070,7 +4187,26 @@ function renderAnalytics(list) {
         <div class="bar-track"><div class="bar-fill" style="width:${Math.round((v / max) * 100)}%"></div></div>
       </div>`).join('')}</div>`;
   };
-  $('#analyticsBody').innerHTML = renderBars('อาการที่พบบ่อย', symMap) + renderBars('ยาที่จ่ายบ่อย', medMap) + (supMap.size ? renderBars('เวชภัณฑ์ที่เบิกบ่อย', supMap) : '');
+  $('#analyticsBody').innerHTML = hourlyHtml + gradeHtml + renderBars('อาการที่พบบ่อย', symMap) + renderBars('ยาที่จ่ายบ่อย', medMap) + (supMap.size ? renderBars('เวชภัณฑ์ที่เบิกบ่อย', supMap) : '');
+}
+
+const prevStatsState = { total: null, active: null, meds: null, avg: null };
+function animateStatValue(el, fromVal, toVal, suffix = '') {
+  if (!el) return;
+  if (fromVal === null || fromVal === toVal || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    el.textContent = `${toVal}${suffix}`;
+    return;
+  }
+  const start = performance.now();
+  const dur = 320;
+  const step = (now) => {
+    const t = Math.min(1, (now - start) / dur);
+    const eased = 1 - Math.pow(1 - t, 3);
+    const cur = Math.round(fromVal + (toVal - fromVal) * eased);
+    el.textContent = `${cur}${suffix}`;
+    if (t < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
 }
 
 function renderHistory() {
@@ -4087,17 +4223,35 @@ function renderHistory() {
   const durs = list.filter((r) => r.timeOut && r.duration !== '' && r.duration != null).map((r) => Number(r.duration));
   const avgDur = durs.length ? Math.round(durs.reduce((a, b) => a + b, 0) / durs.length) : 0;
 
-  $('#stats').innerHTML = `
-    <div class="stat"><b>${list.length}</b><span>จำนวนรายการ</span></div>
-    <div class="stat"><b>${activeNow}</b><span>อยู่ในห้องตอนนี้</span></div>
-    <div class="stat"><b>${medsCount}</b><span>รายการรับยา</span></div>
-    <div class="stat"><b>${durs.length ? `${avgDur} น.` : '-'}</b><span>ใช้เวลาเฉลี่ย</span></div>`;
+  const statsEl = $('#stats');
+  if (!statsEl.querySelector('[data-stat="total"]')) {
+    statsEl.innerHTML = `
+      <div class="stat"><b data-stat="total">${list.length}</b><span>จำนวนรายการ</span></div>
+      <div class="stat"><b data-stat="active">${activeNow}</b><span>อยู่ในห้องตอนนี้</span></div>
+      <div class="stat"><b data-stat="meds">${medsCount}</b><span>รายการรับยา</span></div>
+      <div class="stat"><b data-stat="avg">${durs.length ? `${avgDur} น.` : '-'}</b><span>ใช้เวลาเฉลี่ย</span></div>`;
+  } else {
+    animateStatValue(statsEl.querySelector('[data-stat="total"]'), prevStatsState.total, list.length);
+    animateStatValue(statsEl.querySelector('[data-stat="active"]'), prevStatsState.active, activeNow);
+    animateStatValue(statsEl.querySelector('[data-stat="meds"]'), prevStatsState.meds, medsCount);
+    const avgEl = statsEl.querySelector('[data-stat="avg"]');
+    if (durs.length) animateStatValue(avgEl, prevStatsState.avg ?? 0, avgDur, ' น.');
+    else if (avgEl) avgEl.textContent = '-';
+  }
+  prevStatsState.total = list.length;
+  prevStatsState.active = activeNow;
+  prevStatsState.meds = medsCount;
+  prevStatsState.avg = durs.length ? avgDur : null;
 
   renderAnalytics(list);
 
   const qIds = new Set(LS.get('nr_queue', []).map((x) => x.id));
   const box = $('#historyList');
   if (!list.length) {
+    if (initialSyncing) {
+      box.innerHTML = renderSkeletonCards(3);
+      return;
+    }
     box.innerHTML = '<div class="empty"><svg class="ic"><use href="#i-list"/></svg><span>ไม่พบรายการเข้า-ออกในช่วงที่เลือก</span></div>';
     return;
   }
@@ -4724,11 +4878,19 @@ function mergeVecArrays(localArr, remoteArr, maxLen = 6) {
   return out.slice(0, maxLen);
 }
 
+let initialSyncing = false;
+let hasCompletedFirstSync = false;
+
 async function pullFromSheets(silent = false) {
   if (pulling || flushing || !cfg.url || !navigator.onLine) return;
   const startSeq = localMutationSeq;
   pulling = true;
   window.__rtPulling = true;
+  if (!hasCompletedFirstSync && !getRecords().length) {
+    initialSyncing = true;
+    renderRest();
+    renderHistory();
+  }
   try {
     const days = 14;
     const sep = LOCKED_SYNC_URL.includes('?') ? '&' : '?';
@@ -4868,8 +5030,15 @@ async function pullFromSheets(silent = false) {
     console.warn(e);
     if (!silent) toast('ดึงข้อมูลจาก Google Sheets ไม่สำเร็จ', 'bad');
   } finally {
+    const wasInit = initialSyncing;
+    initialSyncing = false;
+    hasCompletedFirstSync = true;
     pulling = false;
     window.__rtPulling = false;
+    if (wasInit) {
+      renderRest();
+      renderHistory();
+    }
   }
 }
 
@@ -4899,6 +5068,7 @@ let searchIdx = -1;
 function renderSearch() {
   const raw = $('#search').value;
   $('#btnSearchClear').classList.toggle('hidden', !raw.length);
+  $('#btnCmdHint')?.classList.toggle('hidden', Boolean(raw.length));
   const q = raw.trim().toLowerCase();
   const box = $('#searchResults');
   if (!q) { box.classList.add('hidden'); searchIdx = -1; return; }
@@ -4928,6 +5098,7 @@ function pickFromSearch(code) {
   $('#search').value = '';
   $('#search').blur();
   $('#btnSearchClear').classList.add('hidden');
+  $('#btnCmdHint')?.classList.remove('hidden');
   $('#searchResults').classList.add('hidden');
   selectStudent(s, { method: 'ค้นหาชื่อ' });
 }
@@ -4948,6 +5119,7 @@ $('#search').addEventListener('keydown', (e) => {
 $('#btnSearchClear').addEventListener('click', () => {
   $('#search').value = '';
   $('#btnSearchClear').classList.add('hidden');
+  $('#btnCmdHint')?.classList.remove('hidden');
   $('#searchResults').classList.add('hidden');
   $('#search').focus();
 });
@@ -5917,3 +6089,249 @@ $('#btnPrintQr').addEventListener('click', async () => {
   await renderQrPoster();
   window.print();
 });
+
+/* ============================================================================
+ * UI POLISH MODULES (v39): Sliding Nav Pills, Skeletons, Success Card, Ctrl+K
+ * ============================================================================ */
+function renderSkeletonCards(n = 3) {
+  return Array.from({ length: n }, () => `
+    <div class="skel-card" aria-hidden="true">
+      <div class="skel-av"></div>
+      <div class="skel-lines">
+        <div class="skel-line w60"></div>
+        <div class="skel-line w85"></div>
+      </div>
+    </div>`).join('');
+}
+
+let sliderRaf = 0;
+function updateNavSliders() {
+  if (sliderRaf) cancelAnimationFrame(sliderRaf);
+  sliderRaf = requestAnimationFrame(() => {
+    sliderRaf = 0;
+    const deskNav = $('.desk-nav');
+    const deskSlider = $('#deskSlider');
+    const deskActive = $('.desk-tab.active');
+    if (deskNav && deskSlider && deskActive && deskNav.offsetWidth > 0) {
+      deskSlider.style.width = `${deskActive.offsetWidth}px`;
+      deskSlider.style.transform = `translate3d(${deskActive.offsetLeft}px, 0, 0)`;
+      deskNav.classList.add('has-slider');
+    }
+
+    const tabbar = $('.tabbar');
+    const tabSlider = $('#tabSlider');
+    const tabActive = $('.tab.active');
+    if (tabbar && tabSlider && tabActive && tabbar.offsetWidth > 0) {
+      tabSlider.style.width = `${tabActive.offsetWidth}px`;
+      tabSlider.style.transform = `translate3d(${tabActive.offsetLeft}px, 0, 0)`;
+      tabbar.classList.add('has-slider');
+    }
+  });
+}
+window.addEventListener('resize', updateNavSliders);
+
+// Check-in / Check-out Success Celebration Card
+let successTimer = 0;
+function hideSuccessCard() {
+  const el = $('#successOverlay');
+  if (!el) return;
+  clearTimeout(successTimer);
+  el.classList.remove('show');
+  setTimeout(() => { if (!el.classList.contains('show')) el.classList.add('hidden'); }, 220);
+}
+
+function showSuccessCard({ photo, name, meta, title, badge, mode = 'in' }) {
+  const el = $('#successOverlay');
+  if (!el) return;
+  clearTimeout(successTimer);
+  $('#successPhoto').src = photo || AVATAR_FALLBACK;
+  $('#successTitle').textContent = title || 'บันทึกสำเร็จ';
+  $('#successName').textContent = name || '';
+  $('#successMeta').textContent = meta || '';
+  const badgeEl = $('#successBadge');
+  badgeEl.textContent = badge || '';
+  badgeEl.classList.toggle('hidden', !badge);
+  el.dataset.mode = mode;
+
+  // Replay SVG stroke animation cleanly
+  const ring = $('#successRing');
+  ring.classList.remove('play');
+  el.classList.remove('hidden');
+  void el.offsetWidth;
+  el.classList.add('show');
+  ring.classList.add('play');
+
+  successTimer = setTimeout(hideSuccessCard, 1500);
+}
+$('#successOverlay')?.addEventListener('click', hideSuccessCard);
+
+// Command Palette (Ctrl+K / Cmd+K / '/')
+const cmdDlg = $('#cmdModal');
+const cmdInput = $('#cmdInput');
+const cmdList = $('#cmdList');
+let cmdItems = [];
+let cmdIdx = 0;
+
+function openCmdPalette() {
+  if (isStudentMode() || $('#app')?.classList.contains('hidden') || !cmdDlg) return;
+  cmdInput.value = '';
+  renderCmdPalette();
+  if (!cmdDlg.open) cmdDlg.showModal();
+  setTimeout(() => cmdInput.focus(), 20);
+}
+
+function closeCmdPalette() {
+  if (cmdDlg?.open) cmdDlg.close();
+}
+
+function renderCmdPalette() {
+  const q = cmdInput.value.trim().toLowerCase();
+  const openMap = getOpen();
+  const openByCode = new Map(Object.values(openMap).map((r) => [r.code, r]));
+  const items = [];
+
+  if (!q) {
+    const activeList = Object.values(openMap).sort((a, b) => recChronoKey(a).localeCompare(recChronoKey(b)));
+    if (activeList.length) {
+      items.push({ kind: 'head', label: `อยู่ในห้องพยาบาลตอนนี้ (${activeList.length})` });
+      for (const r of activeList.slice(0, 5)) {
+        const s = byCode.get(r.code);
+        items.push({
+          kind: 'open',
+          id: r.id,
+          photo: s?.photo || AVATAR_FALLBACK,
+          title: r.name,
+          sub: `${r.room} · เข้า ${normalizeTime(r.timeIn)} น.${r.bed ? ` · ${r.bed}` : ''}`,
+          badge: fmtDur(mins(r.startMs)),
+        });
+      }
+    }
+    items.push({ kind: 'head', label: 'คำสั่งด่วน' });
+    items.push({ kind: 'act', act: 'scan', icon: 'i-scan', title: 'ไปหน้าสแกนใบหน้า', sub: 'เปิดกล้องและแผงบันทึกเข้า-ออก' });
+    items.push({ kind: 'act', act: 'history', icon: 'i-list', title: 'ดูประวัติและสถิติห้องพยาบาล', sub: 'กราฟช่วงเวลา สัดส่วนระดับชั้น อาการและยา' });
+    items.push({ kind: 'act', act: 'admin', icon: 'i-shield', title: 'เปิดระบบแอดมิน', sub: 'จัดการรายชื่อนักเรียน ใบหน้า ยา เวชภัณฑ์ และตั้งค่า' });
+    items.push({ kind: 'act', act: 'sync', icon: 'i-refresh', title: 'ซิงก์ข้อมูลล่าสุดกับ Google Sheets', sub: 'อัปเดตข้อมูลเข้า-ออกจากทุกเครื่องทันที' });
+    items.push({ kind: 'act', act: 'qr', icon: 'i-qr', title: 'เปิด QR Code เข้าเว็บไซต์', sub: 'บันทึกภาพหรือพิมพ์ป้ายแปะหน้าห้องพยาบาล' });
+  } else {
+    const hits = [];
+    for (let i = 0; i < students.length && hits.length < 12; i++) {
+      if (students[i]._q.includes(q)) hits.push(students[i]);
+    }
+    if (hits.length) {
+      items.push({ kind: 'head', label: `นักเรียนที่พบ (${hits.length})` });
+      for (const s of hits) {
+        const occ = openByCode.get(s.code);
+        items.push({
+          kind: 'student',
+          code: s.code,
+          photo: s.photo || AVATAR_FALLBACK,
+          title: s.name,
+          sub: `รหัส ${s.code} · ${s.room}${s.no ? ` เลขที่ ${s.no}` : ''}`,
+          badge: occ ? 'อยู่ในห้อง' : '',
+        });
+      }
+    }
+  }
+
+  cmdItems = items.filter((x) => x.kind !== 'head');
+  cmdIdx = 0;
+
+  if (!cmdItems.length) {
+    cmdList.innerHTML = '<div class="cmd-empty">ไม่พบรายชื่อนักเรียนที่ตรงกับคำค้น</div>';
+    return;
+  }
+
+  let optIdx = -1;
+  cmdList.innerHTML = items.map((it) => {
+    if (it.kind === 'head') return `<div class="cmd-group">${esc(it.label)}</div>`;
+    optIdx++;
+    const actCls = optIdx === 0 ? 'active' : '';
+    if (it.kind === 'act') {
+      return `
+        <button type="button" class="cmd-item ${actCls}" data-cmd-idx="${optIdx}" role="option">
+          <span class="cmd-ic"><svg class="ic"><use href="#${it.icon}"/></svg></span>
+          <div class="cmd-txt"><b>${esc(it.title)}</b><span>${esc(it.sub)}</span></div>
+        </button>`;
+    }
+    return `
+      <button type="button" class="cmd-item ${actCls}" data-cmd-idx="${optIdx}" role="option">
+        <img src="${it.photo}" alt="" width="38" height="38" loading="lazy">
+        <div class="cmd-txt"><b>${esc(it.title)}</b><span>${esc(it.sub)}</span></div>
+        ${it.badge ? `<span class="tag info">${esc(it.badge)}</span>` : ''}
+      </button>`;
+  }).join('');
+
+  $$('[data-cmd-idx]', cmdList).forEach((btn) => {
+    btn.addEventListener('click', () => execCmdItem(Number(btn.dataset.cmdIdx)));
+    btn.addEventListener('mouseenter', () => {
+      cmdIdx = Number(btn.dataset.cmdIdx);
+      syncCmdHighlight();
+    });
+  });
+}
+
+function syncCmdHighlight() {
+  const btns = $$('[data-cmd-idx]', cmdList);
+  btns.forEach((b, i) => b.classList.toggle('active', i === cmdIdx));
+  btns[cmdIdx]?.scrollIntoView({ block: 'nearest' });
+}
+
+function execCmdItem(idx) {
+  const it = cmdItems[idx];
+  if (!it) return;
+  closeCmdPalette();
+  if (it.kind === 'student') {
+    const s = byCode.get(it.code);
+    if (!s) return;
+    if (isMobileLayout()) switchMobileTab('scan');
+    else switchDeskMode('home');
+    selectStudent(s, { method: 'ค้นหาด่วน (Ctrl+K)' });
+  } else if (it.kind === 'open') {
+    openDetailModal(it.id);
+  } else if (it.kind === 'act') {
+    if (it.act === 'scan') {
+      if (isMobileLayout()) switchMobileTab('scan');
+      else switchDeskMode('home');
+    } else if (it.act === 'history') {
+      if (isMobileLayout()) switchMobileTab('history');
+      else switchDeskMode('history');
+    } else if (it.act === 'admin') {
+      if (isMobileLayout()) switchMobileTab('admin');
+      else switchDeskMode('admin');
+    } else if (it.act === 'sync') {
+      flushQueue();
+      pullFromSheets(false);
+    } else if (it.act === 'qr') {
+      openQrModal();
+    }
+  }
+}
+
+cmdInput?.addEventListener('input', renderCmdPalette);
+cmdInput?.addEventListener('keydown', (e) => {
+  if (!cmdItems.length) return;
+  if (e.key === 'ArrowDown') { e.preventDefault(); cmdIdx = (cmdIdx + 1) % cmdItems.length; syncCmdHighlight(); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); cmdIdx = (cmdIdx - 1 + cmdItems.length) % cmdItems.length; syncCmdHighlight(); }
+  else if (e.key === 'Enter') { e.preventDefault(); execCmdItem(cmdIdx); }
+});
+$('#btnCmdHint')?.addEventListener('click', openCmdPalette);
+$('#btnCloseCmd')?.addEventListener('click', closeCmdPalette);
+cmdDlg?.addEventListener('click', (e) => { if (e.target === cmdDlg) closeCmdPalette(); });
+
+document.addEventListener('keydown', (e) => {
+  if (isStudentMode() || $('#app')?.classList.contains('hidden')) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    if (cmdDlg?.open) closeCmdPalette();
+    else openCmdPalette();
+    return;
+  }
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const tag = (document.activeElement?.tagName || '').toLowerCase();
+    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && !cmdDlg?.open) {
+      e.preventDefault();
+      openCmdPalette();
+    }
+  }
+});
+
