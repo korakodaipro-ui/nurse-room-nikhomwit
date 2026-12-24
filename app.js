@@ -5411,74 +5411,895 @@ $$('#adminStudentFilters button').forEach((b) => {
 $('#btnAddStudent').addEventListener('click', () => openStudentModal(null, 'student'));
 $('#btnAddStaff')?.addEventListener('click', () => openStudentModal(null, 'staff'));
 
-/* ---- Bulk CSV Import Modal (e.g. M.3 roster) ---- */
+/* ---- Smart Drag-and-Drop Bulk Import: Excel/CSV + Photos/Folder/ZIP/Google Drive Auto-Match (v43) ---- */
 const bulkDlg = $('#bulkModal');
-function parseBulkLines(text) {
+let bulkRosterRows = [];
+let bulkPhotos = []; // { id, name, path, folder, room, seq, source:'local'|'zip'|'drive', file?, blob?, driveId?, previewUrl? }
+let bulkMatches = new Map(); // rowKey -> photo
+let bulkCategory = 'student';
+let bulkImporting = false;
+let xlsxLoadPromise = null;
+let jszipLoadPromise = null;
+const natCollator = new Intl.Collator('th', { numeric: true, sensitivity: 'base' });
+
+function loadClassicScript(src, globalName) {
+  if (window[globalName]) return Promise.resolve(window[globalName]);
+  return new Promise((resolve, reject) => {
+    const sc = document.createElement('script');
+    sc.src = src;
+    sc.async = true;
+    sc.onload = () => (window[globalName] ? resolve(window[globalName]) : reject(new Error(`Missing ${globalName}`)));
+    sc.onerror = () => reject(new Error(`Failed to load ${src}`));
+    document.head.appendChild(sc);
+  });
+}
+function ensureXlsx() {
+  if (!xlsxLoadPromise) xlsxLoadPromise = loadClassicScript('./lib/xlsx.mini.min.js', 'XLSX').catch((e) => { xlsxLoadPromise = null; throw e; });
+  return xlsxLoadPromise;
+}
+function ensureJsZip() {
+  if (!jszipLoadPromise) jszipLoadPromise = loadClassicScript('./lib/jszip.min.js', 'JSZip').catch((e) => { jszipLoadPromise = null; throw e; });
+  return jszipLoadPromise;
+}
+
+function extractRoomFromStr(str) {
+  const s = String(str || '').trim();
+  if (!s) return '';
+  // Match ม.4/1, ม4/1, ม.4-1, ม.4_1, M4-1, ห้อง 4/1, 4/1, 4-1, 4_1 (grades 1-6, rooms 1-20)
+  const m1 = s.match(/(?:ม\.?\s*|m\.?\s*)([1-6])\s*[\/\-_.]\s*(\d{1,2})\b/i);
+  if (m1) return `ม.${m1[1]}/${Number(m1[2])}`;
+  const m2 = s.match(/(?:^|[^\d])([1-6])\s*[\/\-_]\s*(\d{1,2})(?:$|[^\d])/);
+  if (m2 && Number(m2[2]) >= 1 && Number(m2[2]) <= 25) return `ม.${m2[1]}/${Number(m2[2])}`;
+  return '';
+}
+
+function extractRoomFromPath(pathStr, folderHint = '') {
+  if (folderHint) {
+    const rHint = extractRoomFromStr(folderHint);
+    if (rHint) return rHint;
+  }
+  const segs = String(pathStr || '').split(/[\/\\]+/).filter(Boolean);
+  // Check deepest folder segments first (and adjacent pairs like ['4', '1'] for Drive folders literally named "4/1")
+  for (let i = segs.length - 2; i >= 0; i--) {
+    const r = extractRoomFromStr(segs[i]);
+    if (r) return r;
+    if (i > 0) {
+      const rPair = extractRoomFromStr(`${segs[i - 1]}/${segs[i]}`);
+      if (rPair) return rPair;
+    }
+  }
+  if (segs.length) return extractRoomFromStr(segs[segs.length - 1]);
+  return '';
+}
+
+function extractSeqFromFilename(name) {
+  const stem = String(name || '').replace(/\.[^.]+$/, '').trim();
+  // Remove room pattern like ม.4-1, 4_1, 4-1 so room numbers aren't mistaken for seat numbers
+  const cleaned = stem
+    .replace(/(?:ม\.?\s*|m\.?\s*)[1-6]\s*[\/\-_.]\s*\d{1,2}/gi, ' ')
+    .replace(/(?:^|[^\d])[1-6]\s*[\/\-_]\s*\d{1,2}(?=$|[^\d])/g, ' ');
+  const mSeat = cleaned.match(/(?:เลขที่|ลำดับ|no\.?|#)\s*0*(\d{1,3})\b/i);
+  if (mSeat) return Number(mSeat[1]);
+  const nums = cleaned.match(/\d+/g);
+  if (!nums || !nums.length) return null;
+  const last = Number(nums[nums.length - 1]);
+  return (last >= 1 && last <= 99) ? last : null;
+}
+
+function extractCodeFromFilename(name) {
+  const stem = String(name || '').replace(/\.[^.]+$/, '').trim();
+  const m = stem.match(/\b([ST]?\d{3,6})\b/i);
+  return m ? m[1].toUpperCase() : stem;
+}
+
+function setBulkStatus(elSel, msg, tone = '') {
+  const el = $(elSel);
+  if (!el) return;
+  el.textContent = msg;
+  el.className = `dz-status muted sm${tone ? ' ' + tone : ''}`;
+}
+
+function parseBulkLines(text, defaultRoom = '') {
   const rows = [];
+  const isStaff = bulkCategory === 'staff';
+  const defRoom = defaultRoom ? (isStaff ? defaultRoom : normalizeRoom(defaultRoom)) : (isStaff ? STAFF_CATEGORY : '');
+  const seqPerRoom = new Map();
   for (const raw of String(text || '').split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
     const sep = line.includes('\t') ? '\t' : ',';
     const parts = line.split(sep).map((x) => x.replace(/^"|"$/g, '').trim());
-    if (parts.length < 3) continue;
-    const [code, name, room, no, advisor] = parts;
-    if (!code || !name || /รหัส|เลขประจำตัว/i.test(code)) continue;
+    if (parts.length < 2) continue;
+    if (/รหัส|เลขประจำตัว|ชื่อ.?สกุล|ลำดับ/i.test(parts[0]) || /ชื่อ.?สกุล/i.test(parts[1])) continue;
+
+    let code = '', name = '', room = '', no = '', advisor = '';
+    if (parts.length >= 3 && !/^\d{1,2}$/.test(parts[0])) {
+      [code, name, room, no, advisor] = parts;
+    } else if (/^\d{1,2}$/.test(parts[0])) {
+      // Format: เลขที่, ชื่อ-สกุล, [ห้อง], [รหัส]
+      no = parts[0];
+      name = parts[1] || '';
+      room = parts[2] || '';
+      code = parts[3] || '';
+    } else {
+      // Format: ชื่อ-สกุล, ห้อง
+      name = parts[0] || '';
+      room = parts[1] || '';
+    }
+    if (!name) continue;
+    const finalRoom = room
+      ? (isStaff ? (isStaffRoom(room) ? room : `ครู / ${room}`) : normalizeRoom(room))
+      : defRoom;
+    const roomKey = finalRoom || '_';
+    const nextSeq = (seqPerRoom.get(roomKey) || 0) + 1;
+    seqPerRoom.set(roomKey, nextSeq);
     rows.push({
-      code,
-      name,
-      room: normalizeRoom(room),
-      no: no && /^\d+$/.test(no) ? Number(no) : '',
+      _key: `r_${rows.length}_${Date.now()}`,
+      code: code || '',
+      name: name.replace(/\s+/g, ' ').trim(),
+      room: finalRoom,
+      no: no && /^\d+$/.test(String(no)) ? Number(no) : nextSeq,
       advisor: advisor || '',
     });
   }
+  return assignAutoCodesForBulk(rows);
+}
+
+function assignAutoCodesForBulk(rows) {
+  const isStaff = bulkCategory === 'staff';
+  const pref = isStaff ? 'T' : 'S';
+  const used = new Set(students.map((s) => String(s.code || '').toUpperCase()));
+  let maxN = 0;
+  const rx = new RegExp(`^${pref}(\\d+)$`, 'i');
+  for (const c of used) {
+    const m = c.match(rx);
+    if (m) maxN = Math.max(maxN, Number(m[1]));
+  }
+  for (const r of rows) {
+    if (r.code) used.add(String(r.code).toUpperCase());
+  }
+  for (const r of rows) {
+    if (!r.code) {
+      let n = maxN + 1;
+      while (used.has(`${pref}${String(n).padStart(3, '0')}`)) n++;
+      maxN = n;
+      r.code = `${pref}${String(n).padStart(3, '0')}`;
+      r._autoCode = true;
+      used.add(r.code);
+    }
+  }
   return rows;
 }
-function updateBulkPreview() {
-  const rows = parseBulkLines($('#bulkText').value);
-  $('#bulkPreview').textContent = rows.length ? `ตรวจพบรายชื่อพร้อมนำเข้า ${rows.length} คน` : '';
+
+async function parseExcelFile(file) {
+  const XLSX = await ensureXlsx();
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, { type: 'array' });
+  const isStaff = bulkCategory === 'staff';
+  const fileRoom = extractRoomFromStr(file.name);
+  const inputDefRoom = $('#bulkDefaultRoom')?.value.trim() || '';
+  const allRows = [];
+
+  for (const sheetName of wb.SheetNames) {
+    const ws = wb.Sheets[sheetName];
+    const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+    if (!aoa || !aoa.length) continue;
+
+    const sheetRoom = extractRoomFromStr(sheetName);
+    const fallbackRoom = sheetRoom || fileRoom || (inputDefRoom ? (isStaff ? inputDefRoom : normalizeRoom(inputDefRoom)) : (isStaff ? STAFF_CATEGORY : ''));
+
+    // Detect header row within first 10 rows
+    let hdrIdx = -1;
+    let col = { no: -1, code: -1, prefix: -1, first: -1, last: -1, full: -1, room: -1, advisor: -1 };
+    for (let r = 0; r < Math.min(10, aoa.length); r++) {
+      const cells = aoa[r].map((v) => String(v || '').trim());
+      const mapped = { no: -1, code: -1, prefix: -1, first: -1, last: -1, full: -1, room: -1, advisor: -1 };
+      let hits = 0;
+      cells.forEach((txt, c) => {
+        if (!txt) return;
+        const low = txt.toLowerCase();
+        if (mapped.no < 0 && /^(เลขที่|ที่|ลำดับ|no\.?)$/i.test(txt)) { mapped.no = c; hits++; }
+        else if (mapped.code < 0 && /(เลขประจำตัว|รหัสนักเรียน|รหัสประจำตัว|รหัส|student.?id|^code$|^id$)/i.test(low)) { mapped.code = c; hits++; }
+        else if (mapped.prefix < 0 && /(คำนำหน้า|title|prefix)/i.test(low)) { mapped.prefix = c; hits++; }
+        else if (mapped.full < 0 && /(ชื่อ.?สกุล|ชื่อ.?นามสกุล|fullname|full.?name)/i.test(low)) { mapped.full = c; hits++; }
+        else if (mapped.first < 0 && /(^ชื่อ$|ชื่อจริง|first.?name)/i.test(low)) { mapped.first = c; hits++; }
+        else if (mapped.last < 0 && /(นามสกุล|สกุล|last.?name|surname)/i.test(low)) { mapped.last = c; hits++; }
+        else if (mapped.room < 0 && /(ชั้น|ห้อง|ระดับ|แผนก|กลุ่มสาระ|ตำแหน่ง|room|class)/i.test(low)) { mapped.room = c; hits++; }
+        else if (mapped.advisor < 0 && /(ที่ปรึกษา|advisor)/i.test(low)) { mapped.advisor = c; hits++; }
+      });
+      if (hits >= 2 || (hits >= 1 && (mapped.full >= 0 || mapped.first >= 0))) {
+        hdrIdx = r;
+        col = mapped;
+        break;
+      }
+    }
+
+    const startRow = hdrIdx >= 0 ? hdrIdx + 1 : 0;
+    const seqPerRoom = new Map();
+    for (let r = startRow; r < aoa.length; r++) {
+      const row = aoa[r].map((v) => String(v ?? '').trim());
+      if (row.every((v) => !v)) continue;
+
+      let code = '', name = '', room = '', no = '', advisor = '';
+      if (hdrIdx >= 0) {
+        code = col.code >= 0 ? row[col.code] : '';
+        no = col.no >= 0 ? row[col.no] : '';
+        room = col.room >= 0 ? row[col.room] : '';
+        advisor = col.advisor >= 0 ? row[col.advisor] : '';
+        if (col.full >= 0 && row[col.full]) {
+          const pref = col.prefix >= 0 ? row[col.prefix] : '';
+          name = pref && !row[col.full].startsWith(pref) ? `${pref}${row[col.full]}` : row[col.full];
+        } else if (col.first >= 0 && row[col.first]) {
+          const pref = col.prefix >= 0 ? row[col.prefix] : '';
+          const last = col.last >= 0 ? row[col.last] : '';
+          name = `${pref}${pref.endsWith('.') ? ' ' : ''}${row[col.first]}${last ? ' ' + last : ''}`.trim();
+        }
+      } else {
+        // Heuristic fallback without header row
+        const nonEmpty = row.filter(Boolean);
+        if (!nonEmpty.length) continue;
+        if (/^\d{1,2}$/.test(row[0]) && row[1] && /[ก-๛a-zA-Z]{2,}/.test(row[1])) {
+          no = row[0];
+          if (/^\d{4,6}$/.test(row[1]) && row[2]) {
+            code = row[1];
+            name = [row[2], row[3]].filter((x) => x && !extractRoomFromStr(x)).join(' ').trim();
+          } else {
+            name = row[1];
+            if (row[2] && !extractRoomFromStr(row[2]) && !/^\d+$/.test(row[2])) name = `${name} ${row[2]}`.trim();
+          }
+          const foundRoom = row.find((c) => extractRoomFromStr(c));
+          if (foundRoom) room = foundRoom;
+        } else if (/^\d{4,6}$/.test(row[0]) && row[1]) {
+          code = row[0];
+          name = row[1];
+          room = row[2] || '';
+          no = row[3] || '';
+          advisor = row[4] || '';
+        } else if (/[ก-๛]{2,}/.test(row[0])) {
+          name = row[0];
+          room = row[1] || '';
+        }
+      }
+
+      name = name.replace(/\s+/g, ' ').trim();
+      if (!name || /^(ชื่อ|รวม|หมายเหตุ|ลงชื่อ|ครูที่ปรึกษา)/i.test(name)) continue;
+      if (code && /รหัส|เลขประจำตัว/i.test(code)) continue;
+
+      const normRoom = room
+        ? (isStaff ? (isStaffRoom(room) ? room : `ครู / ${room}`) : (extractRoomFromStr(room) || normalizeRoom(room)))
+        : fallbackRoom;
+      const rKey = normRoom || '_';
+      const nextSeq = (seqPerRoom.get(rKey) || 0) + 1;
+      seqPerRoom.set(rKey, nextSeq);
+      const numNo = no && /^\d+$/.test(String(no)) ? Number(no) : nextSeq;
+
+      allRows.push({
+        _key: `xl_${allRows.length}_${Date.now()}`,
+        code: String(code || '').trim(),
+        name,
+        room: normRoom,
+        no: numNo,
+        advisor: String(advisor || '').trim(),
+      });
+    }
+  }
+  return assignAutoCodesForBulk(allRows);
 }
+
+function revokeBulkPhotoUrls() {
+  for (const p of bulkPhotos) {
+    if (p.previewUrl && p.previewUrl.startsWith('blob:')) {
+      try { URL.revokeObjectURL(p.previewUrl); } catch {}
+    }
+  }
+}
+
+async function collectFilesFromDataTransfer(dt) {
+  const out = [];
+  const items = dt?.items ? [...dt.items] : [];
+  if (items.length && typeof items[0].webkitGetAsEntry === 'function') {
+    const walkEntry = async (entry, relPath) => {
+      if (!entry) return;
+      if (entry.isFile) {
+        const file = await new Promise((res) => entry.file(res, () => res(null)));
+        if (file) out.push({ file, path: relPath ? `${relPath}/${file.name}` : file.name });
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        const readAll = async () => {
+          const entries = [];
+          while (true) {
+            const batch = await new Promise((res) => reader.readEntries(res, () => res([])));
+            if (!batch || !batch.length) break;
+            entries.push(...batch);
+          }
+          return entries;
+        };
+        const children = await readAll();
+        const nextRel = relPath ? `${relPath}/${entry.name}` : entry.name;
+        for (const ch of children) await walkEntry(ch, nextRel);
+      }
+    };
+    for (const it of items) {
+      if (it.kind === 'file') {
+        const entry = it.webkitGetAsEntry();
+        if (entry) await walkEntry(entry, '');
+      }
+    }
+    return out;
+  }
+  const files = dt?.files ? [...dt.files] : [];
+  for (const f of files) out.push({ file: f, path: f.webkitRelativePath || f.name });
+  return out;
+}
+
+async function addPhotoEntries(fileEntries) {
+  const added = [];
+  for (const { file, path } of fileEntries) {
+    if (!file) continue;
+    const lower = file.name.toLowerCase();
+    if (lower.startsWith('.') || path.includes('__MACOSX')) continue;
+    if (lower.endsWith('.zip')) {
+      setBulkStatus('#bulkPhotoStatus', `กำลังแตกไฟล์ ZIP: ${file.name}…`);
+      try {
+        const JSZip = await ensureJsZip();
+        const zip = await JSZip.loadAsync(file);
+        const names = Object.keys(zip.files).sort(natCollator.compare);
+        for (const zName of names) {
+          const zObj = zip.files[zName];
+          if (zObj.dir || zName.includes('__MACOSX')) continue;
+          const baseName = zName.split('/').pop() || '';
+          if (!baseName || baseName.startsWith('.') || !/\.(jpg|jpeg|png|webp|bmp)$/i.test(baseName)) continue;
+          const blob = await zObj.async('blob');
+          const previewUrl = URL.createObjectURL(blob);
+          added.push({
+            id: `zip_${bulkPhotos.length + added.length}_${Date.now()}`,
+            name: baseName,
+            path: zName,
+            folder: zName.split('/').slice(0, -1).join('/'),
+            room: extractRoomFromPath(zName),
+            seq: extractSeqFromFilename(baseName),
+            codeHint: extractCodeFromFilename(baseName),
+            source: 'zip',
+            blob,
+            previewUrl,
+          });
+        }
+      } catch (err) {
+        console.error(err);
+        setBulkStatus('#bulkPhotoStatus', `ไม่สามารถอ่านไฟล์ ZIP (${file.name}) ได้`, 'bad');
+      }
+      continue;
+    }
+    if (file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|bmp)$/i.test(lower)) {
+      const fullPath = path || file.webkitRelativePath || file.name;
+      const previewUrl = URL.createObjectURL(file);
+      added.push({
+        id: `loc_${bulkPhotos.length + added.length}_${Date.now()}`,
+        name: file.name,
+        path: fullPath,
+        folder: fullPath.split(/[\/\\]/).slice(0, -1).join('/'),
+        room: extractRoomFromPath(fullPath),
+        seq: extractSeqFromFilename(file.name),
+        codeHint: extractCodeFromFilename(file.name),
+        source: 'local',
+        file,
+        previewUrl,
+      });
+    }
+  }
+  if (added.length) {
+    bulkPhotos.push(...added);
+    bulkPhotos.sort((a, b) => natCollator.compare(a.path, b.path));
+    const rooms = [...new Set(bulkPhotos.map((p) => p.room).filter(Boolean))];
+    setBulkStatus(
+      '#bulkPhotoStatus',
+      `โหลดรูปภาพแล้ว ${bulkPhotos.length} รูป${rooms.length ? ` (พบโฟลเดอร์ห้อง: ${rooms.slice(0, 6).join(', ')}${rooms.length > 6 ? '…' : ''})` : ''}`,
+      'ok'
+    );
+    $('#btnBulkClearPhotos')?.classList.remove('hidden');
+    runBulkAutoMatch();
+  }
+}
+
+function extractDriveFolderId(url) {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  const m1 = s.match(/\/folders\/([a-zA-Z0-9_-]{10,})/);
+  if (m1) return m1[1];
+  const m2 = s.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+  if (m2) return m2[1];
+  if (/^[a-zA-Z0-9_-]{15,}$/.test(s)) return s;
+  return '';
+}
+
+async function loadPhotosFromGoogleDrive() {
+  const rawUrl = $('#bulkDriveUrl')?.value.trim();
+  const folderId = extractDriveFolderId(rawUrl);
+  if (!folderId) {
+    setBulkStatus('#bulkPhotoStatus', 'กรุณาวางลิงก์โฟลเดอร์ Google Drive ให้ถูกต้อง (เช่น https://drive.google.com/drive/folders/...)', 'warn');
+    return;
+  }
+  const syncUrl = LOCKED_SYNC_URL;
+  const btn = $('#btnBulkLoadDrive');
+  if (btn) btn.disabled = true;
+  setBulkStatus('#bulkPhotoStatus', 'กำลังดึงรายชื่อโฟลเดอร์และรูปภาพจาก Google Drive…');
+  try {
+    const res = await fetch(`${syncUrl}?action=driveList&folderId=${encodeURIComponent(folderId)}`, { cache: 'no-store' });
+    const data = await res.json();
+    if (!data || !data.ok || !Array.isArray(data.files)) {
+      const msg = data?.error
+        ? data.error
+        : 'Apps Script ที่เชื่อมต่อยังไม่รองรับการดึงรูปจาก Drive โดยตรง · วิธีที่เร็วที่สุด: กดดาวน์โหลดโฟลเดอร์จาก Google Drive เป็นไฟล์ .zip แล้วลากไฟล์ .zip มาวางด้านบนได้เลย (หรืออัปเดตโค้ด apps-script/Code.gs v5)';
+      setBulkStatus('#bulkPhotoStatus', msg, 'warn');
+      return;
+    }
+    if (!data.files.length) {
+      setBulkStatus('#bulkPhotoStatus', `ไม่พบไฟล์รูปภาพในโฟลเดอร์ "${data.folderName || folderId}"`, 'warn');
+      return;
+    }
+    const drivePhotos = data.files.map((f, idx) => ({
+      id: `drv_${idx}_${f.id}`,
+      name: f.name,
+      path: f.path || `${f.folder || ''}/${f.name}`,
+      folder: f.folder || '',
+      room: extractRoomFromPath(f.path || `${f.folder || ''}/${f.name}`, f.folder || ''),
+      seq: extractSeqFromFilename(f.name),
+      codeHint: extractCodeFromFilename(f.name),
+      source: 'drive',
+      driveId: f.id,
+      previewUrl: '',
+    }));
+    bulkPhotos.push(...drivePhotos);
+    bulkPhotos.sort((a, b) => natCollator.compare(a.path, b.path));
+    const rooms = [...new Set(bulkPhotos.map((p) => p.room).filter(Boolean))];
+    setBulkStatus(
+      '#bulkPhotoStatus',
+      `ดึงรูปจาก Google Drive (${data.folderName || 'สำเร็จ'}) แล้ว ${drivePhotos.length} รูป${rooms.length ? ` · ห้อง: ${rooms.slice(0, 6).join(', ')}${rooms.length > 6 ? '…' : ''}` : ''}`,
+      'ok'
+    );
+    $('#btnBulkClearPhotos')?.classList.remove('hidden');
+    runBulkAutoMatch();
+  } catch (err) {
+    console.error(err);
+    setBulkStatus('#bulkPhotoStatus', 'เชื่อมต่อ Google Drive ไม่สำเร็จ · แนะนำให้ดาวน์โหลดโฟลเดอร์เป็น .zip จาก Drive แล้วลากไฟล์ .zip มาวางในกรอบด้านบนได้เลย', 'warn');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function runBulkAutoMatch() {
+  bulkMatches = new Map();
+  if (!bulkRosterRows.length) {
+    $('#bulkMatchWrap')?.classList.add('hidden');
+    return;
+  }
+  const mode = $('#bulkMatchMode')?.value || 'auto';
+  const usedPhotoIds = new Set();
+  const assign = (row, photo) => {
+    bulkMatches.set(row._key, photo);
+    usedPhotoIds.add(photo.id);
+  };
+
+  if (bulkPhotos.length) {
+    // Pass 1: Exact student code match (always in 'auto' and 'code')
+    if (mode === 'auto' || mode === 'code') {
+      const byCodePhoto = new Map();
+      for (const p of bulkPhotos) {
+        if (p.codeHint) byCodePhoto.set(p.codeHint.toUpperCase(), p);
+      }
+      for (const r of bulkRosterRows) {
+        if (bulkMatches.has(r._key) || !r.code) continue;
+        const p = byCodePhoto.get(String(r.code).toUpperCase());
+        if (p && !usedPhotoIds.has(p.id)) assign(r, p);
+      }
+    }
+
+    if (mode === 'auto' || mode === 'order') {
+      // Group unmatched rows by room
+      const rowsByRoom = new Map();
+      for (const r of bulkRosterRows) {
+        if (bulkMatches.has(r._key)) continue;
+        const rk = r.room || '_';
+        if (!rowsByRoom.has(rk)) rowsByRoom.set(rk, []);
+        rowsByRoom.get(rk).push(r);
+      }
+      // Group unused photos by room
+      const photosByRoom = new Map();
+      for (const p of bulkPhotos) {
+        if (usedPhotoIds.has(p.id)) continue;
+        const pk = p.room || '_';
+        if (!photosByRoom.has(pk)) photosByRoom.set(pk, []);
+        photosByRoom.get(pk).push(p);
+      }
+
+      const matchRoomPool = (rList, pList) => {
+        const sortedRows = [...rList].sort((a, b) => (Number(a.no) || 9999) - (Number(b.no) || 9999));
+        const sortedPhotos = [...pList].sort((a, b) => {
+          if (a.seq != null && b.seq != null && a.seq !== b.seq) return a.seq - b.seq;
+          return natCollator.compare(a.name, b.name);
+        });
+        // Pass 2 (auto): match by explicit เลขที่ (seat number in filename)
+        if (mode === 'auto') {
+          const photoBySeq = new Map();
+          for (const p of sortedPhotos) {
+            if (p.seq != null && !photoBySeq.has(p.seq)) photoBySeq.set(p.seq, p);
+          }
+          for (const r of sortedRows) {
+            if (bulkMatches.has(r._key) || !r.no) continue;
+            const p = photoBySeq.get(Number(r.no));
+            if (p && !usedPhotoIds.has(p.id)) assign(r, p);
+          }
+        }
+        // Pass 3: match remaining by 1-to-1 sorted order (1st photo -> 1st student)
+        const remRows = sortedRows.filter((r) => !bulkMatches.has(r._key));
+        const remPhotos = sortedPhotos.filter((p) => !usedPhotoIds.has(p.id));
+        const pairCount = Math.min(remRows.length, remPhotos.length);
+        for (let i = 0; i < pairCount; i++) {
+          assign(remRows[i], remPhotos[i]);
+        }
+      };
+
+      // Match same-room pools first (e.g. 4/1 roster <-> 4/1 folder)
+      for (const [rk, rList] of rowsByRoom.entries()) {
+        const pList = photosByRoom.get(rk);
+        if (pList && pList.length) matchRoomPool(rList, pList);
+      }
+
+      // Fallback: if photos had no room folder detected (flat drag-and-drop), match against remaining rows
+      const flatPhotos = (photosByRoom.get('_') || []).filter((p) => !usedPhotoIds.has(p.id));
+      const stillUnmatchedRows = bulkRosterRows.filter((r) => !bulkMatches.has(r._key));
+      if (flatPhotos.length && stillUnmatchedRows.length) {
+        // First try first-name match (great for teacher/staff photos)
+        if (mode === 'auto') {
+          for (const r of stillUnmatchedRows) {
+            const first = splitName(r.name).first;
+            if (!first || first.length < 2) continue;
+            const p = flatPhotos.find((ph) => !usedPhotoIds.has(ph.id) && ph.name.includes(first));
+            if (p) assign(r, p);
+          }
+        }
+        const remR = stillUnmatchedRows.filter((r) => !bulkMatches.has(r._key));
+        const remP = flatPhotos.filter((p) => !usedPhotoIds.has(p.id));
+        if (remR.length && remP.length) matchRoomPool(remR, remP);
+      }
+    }
+  }
+  renderBulkMatchPreview();
+}
+
+function renderBulkMatchPreview() {
+  const wrap = $('#bulkMatchWrap');
+  if (!bulkRosterRows.length) {
+    wrap?.classList.add('hidden');
+    return;
+  }
+  wrap?.classList.remove('hidden');
+  const total = bulkRosterRows.length;
+  let matched = 0;
+  for (const r of bulkRosterRows) if (bulkMatches.has(r._key)) matched++;
+  const unmatched = total - matched;
+  $('#bulkPreview').innerHTML = `
+    <span class="bulk-pill">รายชื่อ ${total} คน</span>
+    ${bulkPhotos.length ? `<span class="bulk-pill ok">จับคู่รูปแล้ว ${matched} คน</span>` : ''}
+    ${bulkPhotos.length && unmatched > 0 ? `<span class="bulk-pill warn">ยังไม่มีรูป ${unmatched} คน</span>` : ''}`;
+
+  const submitBtn = $('#btnSubmitBulk');
+  if (submitBtn) {
+    submitBtn.innerHTML = matched > 0
+      ? `<svg class="ic"><use href="#i-save"/></svg>วิเคราะห์ใบหน้า (${matched}) &amp; นำเข้าทั้งหมด (${total} คน)`
+      : `<svg class="ic"><use href="#i-save"/></svg>นำเข้ารายชื่อทั้งหมด (${total} คน)`;
+  }
+
+  const listEl = $('#bulkMatchList');
+  if (!listEl) return;
+  const maxShow = 120;
+  const shown = bulkRosterRows.slice(0, maxShow);
+  listEl.innerHTML = shown.map((r) => {
+    const ph = bulkMatches.get(r._key);
+    const thumb = ph?.previewUrl
+      ? `<img src="${ph.previewUrl}" alt="">`
+      : (ph?.source === 'drive' ? '<span>Drive</span>' : `<span>${r.no || '-'}</span>`);
+    const tagTxt = ph
+      ? `${ph.source === 'drive' ? 'Drive: ' : ''}${ph.room ? ph.room.replace('ม.', '') + ' / ' : ''}${ph.name}`
+      : 'ยังไม่มีรูป';
+    return `
+      <div class="bm-row" data-rk="${esc(r._key)}">
+        <div class="bm-thumb">${thumb}</div>
+        <div class="bm-info">
+          <b>${esc(r.name)}</b>
+          <small>${esc(r.room || 'ไม่ระบุห้อง')}${r.no ? ` · เลขที่ ${r.no}` : ''} · รหัส ${esc(r.code)}${r._autoCode ? ' (อัตโนมัติ)' : ''}</small>
+        </div>
+        <div class="bm-match">
+          <span class="bm-tag ${ph ? '' : 'none'}" title="${esc(tagTxt)}">${esc(tagTxt)}</span>
+          ${ph ? `<button type="button" class="bm-unmatch" data-unmatch="${esc(r._key)}" title="ยกเลิกการจับคู่รูปนี้">&times;</button>` : ''}
+        </div>
+      </div>`;
+  }).join('') + (total > maxShow ? `<div class="bm-row"><div class="bm-info"><small>แสดงตัวอย่าง ${maxShow} คนแรก (จะนำเข้าครบทั้งหมด ${total} คน)</small></div></div>` : '');
+
+  $$('[data-unmatch]', listEl).forEach((b) => {
+    b.addEventListener('click', () => {
+      bulkMatches.delete(b.dataset.unmatch);
+      renderBulkMatchPreview();
+    });
+  });
+}
+
+function updateBulkFromText() {
+  const txt = $('#bulkText')?.value || '';
+  const defRoom = $('#bulkDefaultRoom')?.value.trim() || '';
+  bulkRosterRows = parseBulkLines(txt, defRoom);
+  if (bulkRosterRows.length) {
+    setBulkStatus('#bulkRosterStatus', `พบรายชื่อจากข้อความ ${bulkRosterRows.length} คน`, 'ok');
+  } else {
+    setBulkStatus('#bulkRosterStatus', 'ยังไม่ได้เลือกไฟล์รายชื่อ');
+  }
+  runBulkAutoMatch();
+}
+
+async function handleRosterFiles(fileList) {
+  const files = [...(fileList || [])].filter(Boolean);
+  if (!files.length) return;
+  const all = [];
+  const names = [];
+  for (const f of files) {
+    const low = f.name.toLowerCase();
+    if (low.endsWith('.xlsx') || low.endsWith('.xls')) {
+      setBulkStatus('#bulkRosterStatus', `กำลังอ่านไฟล์ Excel: ${f.name}…`);
+      try {
+        const parsed = await parseExcelFile(f);
+        all.push(...parsed);
+        names.push(f.name);
+      } catch (err) {
+        console.error(err);
+        setBulkStatus('#bulkRosterStatus', `อ่านไฟล์ Excel (${f.name}) ไม่สำเร็จ`, 'bad');
+        return;
+      }
+    } else if (low.endsWith('.csv') || low.endsWith('.txt') || f.type.startsWith('text/')) {
+      const txt = await f.text();
+      const defRoom = $('#bulkDefaultRoom')?.value.trim() || extractRoomFromStr(f.name);
+      all.push(...parseBulkLines(txt, defRoom));
+      names.push(f.name);
+    }
+  }
+  if (!all.length) {
+    setBulkStatus('#bulkRosterStatus', 'ไม่พบรายชื่อในไฟล์ที่เลือก กรุณาตรวจสอบหัวตารางชื่อ-สกุล', 'warn');
+    return;
+  }
+  bulkRosterRows = assignAutoCodesForBulk(all);
+  const rooms = [...new Set(bulkRosterRows.map((r) => r.room).filter(Boolean))];
+  setBulkStatus(
+    '#bulkRosterStatus',
+    `อ่านไฟล์ ${names.join(', ')} สำเร็จ: ${bulkRosterRows.length} คน${rooms.length ? ` (${rooms.slice(0, 6).join(', ')}${rooms.length > 6 ? '…' : ''})` : ''}`,
+    'ok'
+  );
+  runBulkAutoMatch();
+}
+
+function resetBulkModal() {
+  revokeBulkPhotoUrls();
+  bulkRosterRows = [];
+  bulkPhotos = [];
+  bulkMatches = new Map();
+  bulkCategory = 'student';
+  bulkImporting = false;
+  $$('#bulkCatSeg button').forEach((b) => b.classList.toggle('active', b.dataset.cat === 'student'));
+  if ($('#bulkText')) $('#bulkText').value = '';
+  if ($('#bulkDefaultRoom')) $('#bulkDefaultRoom').value = '';
+  if ($('#bulkDriveUrl')) $('#bulkDriveUrl').value = '';
+  if ($('#bulkMatchMode')) $('#bulkMatchMode').value = 'auto';
+  setBulkStatus('#bulkRosterStatus', 'ยังไม่ได้เลือกไฟล์รายชื่อ');
+  setBulkStatus('#bulkPhotoStatus', 'ยังไม่ได้เพิ่มรูปภาพ (นำเข้าเฉพาะรายชื่อก่อนแล้วค่อยเพิ่มรูปทีหลังก็ได้)');
+  $('#btnBulkClearPhotos')?.classList.add('hidden');
+  $('#bulkMatchWrap')?.classList.add('hidden');
+  $('#bulkProgressWrap')?.classList.add('hidden');
+  if ($('#btnSubmitBulk')) $('#btnSubmitBulk').disabled = false;
+}
+
 $('#btnBulkImport').addEventListener('click', () => {
-  $('#bulkText').value = '';
-  $('#bulkPreview').textContent = '';
+  resetBulkModal();
   bulkDlg.showModal();
 });
-$('#btnCloseBulk').addEventListener('click', () => bulkDlg.close());
-$('#btnCancelBulk').addEventListener('click', () => bulkDlg.close());
-$('#bulkText').addEventListener('input', updateBulkPreview);
-$('#bulkCsvFile').addEventListener('change', async (e) => {
-  const f = e.target.files?.[0];
-  e.target.value = '';
-  if (!f) return;
-  $('#bulkText').value = await f.text();
-  updateBulkPreview();
+$('#btnCloseBulk').addEventListener('click', () => { if (!bulkImporting) { revokeBulkPhotoUrls(); bulkDlg.close(); } });
+$('#btnCancelBulk').addEventListener('click', () => { if (!bulkImporting) { revokeBulkPhotoUrls(); bulkDlg.close(); } });
+
+$$('#bulkCatSeg button').forEach((b) => b.addEventListener('click', () => {
+  bulkCategory = b.dataset.cat === 'staff' ? 'staff' : 'student';
+  $$('#bulkCatSeg button').forEach((x) => x.classList.toggle('active', x === b));
+  if ($('#bulkDefaultRoom')) {
+    $('#bulkDefaultRoom').placeholder = bulkCategory === 'staff'
+      ? 'กลุ่มงานเริ่มต้น (เช่น ครู / วิทย์-คณิต)'
+      : 'ห้องเริ่มต้น (ถ้าในไฟล์ไม่มี เช่น ม.4/1)';
+  }
+  if ($('#bulkText')?.value.trim()) updateBulkFromText();
+}));
+
+$('#bulkText').addEventListener('input', updateBulkFromText);
+$('#bulkDefaultRoom')?.addEventListener('change', () => {
+  const def = $('#bulkDefaultRoom').value.trim();
+  if (!def || !bulkRosterRows.length) return;
+  const norm = bulkCategory === 'staff' ? (isStaffRoom(def) ? def : `ครู / ${def}`) : normalizeRoom(def);
+  for (const r of bulkRosterRows) {
+    if (!r.room) r.room = norm;
+  }
+  runBulkAutoMatch();
 });
-$('#bulkForm').addEventListener('submit', (e) => {
+$('#bulkMatchMode')?.addEventListener('change', runBulkAutoMatch);
+
+$('#bulkCsvFile').addEventListener('change', async (e) => {
+  const files = e.target.files;
+  await handleRosterFiles(files);
+  e.target.value = '';
+});
+$('#bulkPhotoFiles')?.addEventListener('change', async (e) => {
+  const entries = [...(e.target.files || [])].map((f) => ({ file: f, path: f.webkitRelativePath || f.name }));
+  await addPhotoEntries(entries);
+  e.target.value = '';
+});
+$('#bulkPhotoFolder')?.addEventListener('change', async (e) => {
+  const entries = [...(e.target.files || [])].map((f) => ({ file: f, path: f.webkitRelativePath || f.name }));
+  await addPhotoEntries(entries);
+  e.target.value = '';
+});
+$('#btnBulkClearPhotos')?.addEventListener('click', () => {
+  revokeBulkPhotoUrls();
+  bulkPhotos = [];
+  setBulkStatus('#bulkPhotoStatus', 'ล้างรูปภาพแล้ว');
+  $('#btnBulkClearPhotos')?.classList.add('hidden');
+  runBulkAutoMatch();
+});
+$('#btnBulkLoadDrive')?.addEventListener('click', loadPhotosFromGoogleDrive);
+
+function bindDropZone(zoneEl, onDropTransfer) {
+  if (!zoneEl) return;
+  ['dragenter', 'dragover'].forEach((ev) => zoneEl.addEventListener(ev, (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    zoneEl.classList.add('dragover');
+  }));
+  ['dragleave', 'drop'].forEach((ev) => zoneEl.addEventListener(ev, (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    zoneEl.classList.remove('dragover');
+  }));
+  zoneEl.addEventListener('drop', async (e) => {
+    await onDropTransfer(e.dataTransfer);
+  });
+}
+
+bindDropZone($('#bulkRosterDrop'), async (dt) => {
+  const entries = await collectFilesFromDataTransfer(dt);
+  const rosterFiles = entries.map((x) => x.file).filter((f) => /\.(xlsx|xls|csv|txt)$/i.test(f.name));
+  const photoEntries = entries.filter((x) => /\.(jpg|jpeg|png|webp|bmp|zip)$/i.test(x.file.name));
+  if (rosterFiles.length) await handleRosterFiles(rosterFiles);
+  if (photoEntries.length) await addPhotoEntries(photoEntries);
+});
+
+bindDropZone($('#bulkPhotoDrop'), async (dt) => {
+  const entries = await collectFilesFromDataTransfer(dt);
+  const rosterFiles = entries.map((x) => x.file).filter((f) => /\.(xlsx|xls|csv|txt)$/i.test(f.name));
+  const photoEntries = entries.filter((x) => /\.(jpg|jpeg|png|webp|bmp|zip)$/i.test(x.file.name));
+  if (photoEntries.length) await addPhotoEntries(photoEntries);
+  if (rosterFiles.length) await handleRosterFiles(rosterFiles);
+});
+
+async function loadBulkPhotoImage(photo) {
+  let srcUrl = photo.previewUrl;
+  if (photo.source === 'drive' && photo.driveId) {
+    const res = await fetch(`${LOCKED_SYNC_URL}?action=driveFile&fileId=${encodeURIComponent(photo.driveId)}`, { cache: 'no-store' });
+    const data = await res.json();
+    if (!data?.ok || !data?.dataUrl) throw new Error(data?.error || 'Drive image fetch failed');
+    srcUrl = data.dataUrl;
+  }
+  const img = new Image();
+  await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = srcUrl; });
+  return img;
+}
+
+function makeFallbackThumb(img) {
+  const tc = document.createElement('canvas');
+  tc.width = 160; tc.height = 160;
+  const s = Math.min(img.naturalWidth, img.naturalHeight);
+  const sx = (img.naturalWidth - s) / 2;
+  const sy = (img.naturalHeight - s) / 2;
+  tc.getContext('2d').drawImage(img, sx, sy, s, s, 0, 0, 160, 160);
+  return tc.toDataURL('image/jpeg', 0.78);
+}
+
+$('#bulkForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const rows = parseBulkLines($('#bulkText').value);
-  if (!rows.length) { toast('ไม่พบรายชื่อที่ถูกต้องตามรูปแบบ', 'bad'); return; }
+  if (bulkImporting) return;
+  if (!bulkRosterRows.length && $('#bulkText')?.value.trim()) updateBulkFromText();
+  if (!bulkRosterRows.length) { toast('กรุณาลากไฟล์ Excel/CSV หรือวางรายชื่อก่อน', 'bad'); return; }
+
+  bulkImporting = true;
+  const submitBtn = $('#btnSubmitBulk');
+  if (submitBtn) submitBtn.disabled = true;
+  const progWrap = $('#bulkProgressWrap');
+  const progText = $('#bulkProgressText');
+  const progPct = $('#bulkProgressPct');
+  const progBar = $('#bulkProgressBar');
+  progWrap?.classList.remove('hidden');
+
+  const total = bulkRosterRows.length;
+  const matchedTotal = bulkRosterRows.filter((r) => bulkMatches.has(r._key)).length;
+  let faceOk = 0;
+  let faceSkip = 0;
+
+  if (matchedTotal > 0) {
+    if (progText) progText.textContent = 'กำลังเตรียมโมเดลวิเคราะห์ใบหน้า 106 จุด…';
+    try { await preloadModels(); } catch {}
+  }
+
   const custom = getCustomStudents();
-  for (const r of rows) {
+  for (let i = 0; i < total; i++) {
+    const r = bulkRosterRows[i];
+    const pct = Math.round(((i + 1) / total) * 100);
+    if (progText) progText.textContent = `กำลังนำเข้า (${i + 1}/${total}): ${r.name}`;
+    if (progPct) progPct.textContent = `${pct}%`;
+    if (progBar) progBar.style.width = `${pct}%`;
+
     const prev = byCode.get(r.code) || {};
+    let photo = prev.photo || '';
+    let d = Array.isArray(prev.d) ? [...prev.d] : [];
+    let w = Array.isArray(prev.w) ? [...prev.w] : [];
+    let u = Array.isArray(prev.u) ? [...prev.u] : [];
+    let g = prev.g || null;
+
+    const ph = bulkMatches.get(r._key);
+    if (ph) {
+      try {
+        const img = await loadBulkPhotoImage(ph);
+        let res = null;
+        try {
+          res = await extractFaceFromSource(img, img.naturalWidth, img.naturalHeight);
+        } catch { res = null; }
+        if (res) {
+          d = [res.descriptor];
+          if (res.wideDescriptor) w = [res.wideDescriptor];
+          if (res.upperDescriptor) u = [res.upperDescriptor];
+          if (res.geo) g = res.geo;
+          photo = res.photo;
+          faceOk++;
+        } else {
+          photo = makeFallbackThumb(img);
+          faceSkip++;
+        }
+      } catch (err) {
+        console.warn('Bulk photo error:', ph.name, err);
+        faceSkip++;
+      }
+    }
+
     const rec = {
       ...prev,
       code: r.code,
       name: r.name,
-      room: r.room,
-      no: r.no,
+      room: r.room || prev.room || (bulkCategory === 'staff' ? STAFF_CATEGORY : ''),
+      no: bulkCategory === 'staff' ? '' : (r.no || prev.no || ''),
       advisor: r.advisor || prev.advisor || '',
-      photo: prev.photo || '',
-      d: Array.isArray(prev.d) ? prev.d : [],
-      g: prev.g || null,
+      photo,
+      d,
+      w,
+      u,
+      g,
       custom: true,
     };
     custom[r.code] = rec;
     enqueue({ action: 'upsertStudent', ...rec });
+    if (i % 4 === 3) await new Promise((res) => setTimeout(res, 0));
   }
+
   setCustomStudents(custom);
   rebuildStudentIndex();
+  bulkImporting = false;
+  if (submitBtn) submitBtn.disabled = false;
+  revokeBulkPhotoUrls();
   bulkDlg.close();
   renderAdminStudents();
-  toast(`นำเข้ารายชื่อนักเรียน ${rows.length} คนเรียบร้อย`, 'ok');
+  const faceSummary = matchedTotal > 0
+    ? ` · วิเคราะห์ใบหน้าสำเร็จ ${faceOk}/${matchedTotal} รูป${faceSkip ? ` (ข้าม ${faceSkip})` : ''}`
+    : '';
+  toast(`นำเข้าข้อมูล ${total} คนเรียบร้อย${faceSummary}`, 'ok');
 });
 
 /* ---- Student Add/Edit + Live Face Enrollment Modal ---- */

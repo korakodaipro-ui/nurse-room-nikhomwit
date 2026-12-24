@@ -105,9 +105,11 @@ function doGet(e) {
   if (action === 'open') return json_({ ok: true, version: 4, open: listOpen_() });
   if (action === 'today') return json_({ ok: true, version: 4, rows: listHistory_(1, '') });
   if (action === 'history') return json_({ ok: true, version: 4, rows: listHistory_(Number(p.days || 14), p.date || '') });
-  if (action === 'students') return json_({ ok: true, version: 4, students: listStudents_() });
-  if (action === 'settings') return json_({ ok: true, version: 4, settings: getSettings_() });
-  return json_({ ok: true, version: 4, sheet: SpreadsheetApp.getActiveSpreadsheet().getName() });
+  if (action === 'students') return json_({ ok: true, version: 5, students: listStudents_() });
+  if (action === 'settings') return json_({ ok: true, version: 5, settings: getSettings_() });
+  if (action === 'driveList') return json_(driveList_(p.folderId || ''));
+  if (action === 'driveFile') return json_(driveFile_(p.fileId || ''));
+  return json_({ ok: true, version: 5, sheet: SpreadsheetApp.getActiveSpreadsheet().getName() });
 }
 
 function doPost(e) {
@@ -315,3 +317,69 @@ function getSettings_() {
     return null;
   }
 }
+
+/* ---- Google Drive Folder Image Listing & Base64 Fetch (v5) ---- */
+function driveList_(folderId) {
+  if (!folderId) return { ok: false, error: 'กรุณาระบุ Folder ID ของ Google Drive' };
+  try {
+    var root = DriveApp.getFolderById(folderId);
+    var files = [];
+    function walk_(folder, relPath, depth) {
+      if (depth > 3 || files.length >= 1500) return;
+      var it = folder.getFiles();
+      while (it.hasNext() && files.length < 1500) {
+        var f = it.next();
+        var mime = String(f.getMimeType() || '');
+        var name = String(f.getName() || '');
+        if (/^image\//i.test(mime) || /\.(jpg|jpeg|png|webp|bmp)$/i.test(name)) {
+          files.push({
+            id: f.getId(),
+            name: name,
+            folder: relPath || folder.getName(),
+            path: relPath ? (relPath + '/' + name) : (folder.getName() + '/' + name),
+            mime: mime || 'image/jpeg'
+          });
+        }
+      }
+      var subs = folder.getFolders();
+      while (subs.hasNext() && files.length < 1500) {
+        var sf = subs.next();
+        var nextPath = relPath ? (relPath + '/' + sf.getName()) : sf.getName();
+        walk_(sf, nextPath, depth + 1);
+      }
+    }
+    walk_(root, '', 0);
+    return {
+      ok: true,
+      version: 5,
+      folderName: root.getName(),
+      count: files.length,
+      files: files
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'ไม่สามารถเข้าถึงโฟลเดอร์ Google Drive ได้ กรุณาตรวจสอบว่าแชร์โฟลเดอร์เป็น "ทุกคนที่มีลิงก์ดูได้" และอนุญาตสิทธิ์ Drive ใน Apps Script แล้ว (' + String(err) + ')'
+    };
+  }
+}
+
+function driveFile_(fileId) {
+  if (!fileId) return { ok: false, error: 'missing fileId' };
+  try {
+    var f = DriveApp.getFileById(fileId);
+    var blob = f.getBlob();
+    var mime = blob.getContentType() || 'image/jpeg';
+    var b64 = Utilities.base64Encode(blob.getBytes());
+    return {
+      ok: true,
+      id: fileId,
+      name: f.getName(),
+      mime: mime,
+      dataUrl: 'data:' + mime + ';base64,' + b64
+    };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+

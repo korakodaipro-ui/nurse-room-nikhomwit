@@ -18,7 +18,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=42">
+<link rel="stylesheet" href="style.css?v=43">
 <script>
 try {
   var _s = JSON.parse(localStorage.getItem('nr_session') || 'null');
@@ -274,7 +274,7 @@ try {
           <div class="admin-toolbar">
             <span class="input-icon flex1"><svg class="ic"><use href="#i-search"/></svg>
               <input id="adminStudentSearch" type="search" placeholder="ค้นหาชื่อ รหัส ห้อง หรือครู/บุคลากร"></span>
-            <button class="btn" id="btnBulkImport" type="button"><svg class="ic"><use href="#i-upload"/></svg>นำเข้า CSV</button>
+            <button class="btn" id="btnBulkImport" type="button"><svg class="ic"><use href="#i-upload"/></svg>นำเข้า Excel / รูป</button>
             <button class="btn" id="btnAddStaff" type="button"><svg class="ic"><use href="#i-user"/></svg>เพิ่มครู / บุคลากร</button>
             <button class="btn primary" id="btnAddStudent" type="button"><svg class="ic"><use href="#i-plus"/></svg>เพิ่มนักเรียนใหม่</button>
           </div>
@@ -676,26 +676,89 @@ try {
   </div>
 </dialog>
 
-<!-- โมดัลนำเข้ารายชื่อนักเรียนเป็นชุด (CSV) -->
+<!-- โมดัลนำเข้ารายชื่อ + ลากรูปภาพ / Google Drive จับคู่อัตโนมัติ -->
 <dialog id="bulkModal" aria-labelledby="bulkTitle">
-  <div class="dlg-box wide">
+  <div class="dlg-box wide bulk-dlg">
     <div class="dlg-head">
-      <h2 id="bulkTitle">นำเข้ารายชื่อนักเรียนเป็นชุด (เช่น ม.3)</h2>
+      <h2 id="bulkTitle">นำเข้ารายชื่อ &amp; จับคู่รูปภาพอัตโนมัติ</h2>
       <button class="icon-btn" id="btnCloseBulk" type="button" aria-label="ปิด"><svg class="ic"><use href="#i-x"/></svg></button>
     </div>
     <form id="bulkForm" class="dlg-body">
-      <p class="muted sm">วางข้อมูลจาก Excel/CSV ทีละบรรทัด รูปแบบ: <b>รหัส, ชื่อ-สกุล, ชั้น/ห้อง, เลขที่, ครูที่ปรึกษา</b> (ตัวอย่าง: <code>16001, เด็กชายสมชาย ใจดี, ม.3/1, 1, ครูวิภา</code>)</p>
-      <div class="row-btns">
-        <label class="btn sm"><svg class="ic"><use href="#i-upload"/></svg>เลือกไฟล์ CSV<input id="bulkCsvFile" type="file" accept=".csv,text/csv,text/plain" class="hidden"></label>
+      <div class="cat-seg bulk-cat-seg" id="bulkCatSeg" role="group" aria-label="หมวดหมู่ที่จะนำเข้า">
+        <button type="button" class="active" data-cat="student"><svg class="ic"><use href="#i-users"/></svg>นักเรียน</button>
+        <button type="button" data-cat="staff"><svg class="ic"><use href="#i-user"/></svg>ครู / บุคลากร</button>
       </div>
-      <label class="field">
-        <span class="field-label">ข้อมูลรายชื่อนักเรียน</span>
-        <textarea id="bulkText" class="input" rows="8" placeholder="16001, เด็กชายสมชาย ใจดี, ม.3/1, 1, ครูวิภา&#10;16002, เด็กหญิงสุดา รักเรียน, ม.3/1, 2, ครูวิภา"></textarea>
-      </label>
-      <p id="bulkPreview" class="muted sm"></p>
+
+      <div class="bulk-zones">
+        <!-- โซน 1: ลากไฟล์รายชื่อ Excel / CSV -->
+        <div class="drop-zone" id="bulkRosterDrop" tabindex="0">
+          <div class="dz-head">
+            <span class="dz-step">1</span>
+            <div>
+              <b>ลากไฟล์รายชื่อมาวางที่นี่</b>
+              <p class="muted sm">รองรับ Excel (.xlsx, .xls) หลายชีตแยกห้อง, CSV หรือวางข้อความ</p>
+            </div>
+          </div>
+          <div class="dz-actions">
+            <label class="btn sm primary"><svg class="ic"><use href="#i-upload"/></svg>เลือกไฟล์ Excel / CSV<input id="bulkCsvFile" type="file" accept=".xlsx,.xls,.csv,text/csv,text/plain" class="hidden"></label>
+            <input id="bulkDefaultRoom" class="input sm-in" type="text" placeholder="ห้องเริ่มต้น (ถ้าในไฟล์ไม่มี เช่น ม.4/1)">
+          </div>
+          <div id="bulkRosterStatus" class="dz-status muted sm">ยังไม่ได้เลือกไฟล์รายชื่อ</div>
+        </div>
+
+        <!-- โซน 2: ลากรูปภาพ / โฟลเดอร์ / ZIP หรือวางลิงก์ Google Drive -->
+        <div class="drop-zone" id="bulkPhotoDrop" tabindex="0">
+          <div class="dz-head">
+            <span class="dz-step">2</span>
+            <div>
+              <b>ลากรูปภาพ / โฟลเดอร์ห้อง / ไฟล์ ZIP มาวางที่นี่</b>
+              <p class="muted sm">จับคู่อัตโนมัติตามห้อง + เลขที่/ลำดับ (เช่น โฟลเดอร์ 4/1 รูปที่ 1 คู่กับคนเลขที่ 1 ของ 4/1) หรือรหัส</p>
+            </div>
+          </div>
+          <div class="dz-actions">
+            <label class="btn sm"><svg class="ic"><use href="#i-upload"/></svg>เลือกรูป / ZIP<input id="bulkPhotoFiles" type="file" accept="image/*,.zip,application/zip" multiple class="hidden"></label>
+            <label class="btn sm"><svg class="ic"><use href="#i-users"/></svg>เลือกทั้งโฟลเดอร์<input id="bulkPhotoFolder" type="file" webkitdirectory directory multiple class="hidden"></label>
+            <button class="btn sm ghost danger hidden" type="button" id="btnBulkClearPhotos">ล้างรูป</button>
+          </div>
+          <div class="bulk-drive-row">
+            <input id="bulkDriveUrl" class="input sm-in" type="url" placeholder="หรือวางลิงก์โฟลเดอร์ Google Drive (https://drive.google.com/drive/folders/...)">
+            <button class="btn sm" type="button" id="btnBulkLoadDrive">ดึงรูปจาก Drive</button>
+          </div>
+          <div id="bulkPhotoStatus" class="dz-status muted sm">ยังไม่ได้เพิ่มรูปภาพ (นำเข้าเฉพาะรายชื่อก่อนแล้วค่อยเพิ่มรูปทีหลังก็ได้)</div>
+        </div>
+      </div>
+
+      <details id="bulkTextDetails" class="more-details">
+        <summary>หรือวางรายชื่อแบบข้อความ (CSV / คัดลอกจาก Excel)</summary>
+        <div class="more-body">
+          <textarea id="bulkText" class="input" rows="5" placeholder="16001, เด็กชายสมชาย ใจดี, ม.4/1, 1, ครูวิภา&#10;16002, เด็กหญิงสุดา รักเรียน, ม.4/1, 2, ครูวิภา"></textarea>
+        </div>
+      </details>
+
+      <!-- สรุปและตารางตรวจสอบการจับคู่อัตโนมัติ -->
+      <div id="bulkMatchWrap" class="bulk-match-wrap hidden">
+        <div class="bulk-summary-bar">
+          <div id="bulkPreview" class="bulk-pills"></div>
+          <select id="bulkMatchMode" class="input sm-in" aria-label="วิธีจับคู่รูปภาพ">
+            <option value="auto">จับคู่อัตโนมัติ (รหัส / ห้อง+เลขที่ / ลำดับรูป)</option>
+            <option value="order">เรียงตามลำดับในแต่ละห้อง (รูปที่ 1 = คนที่ 1)</option>
+            <option value="code">จับคู่เฉพาะชื่อไฟล์ตรงเลขประจำตัว</option>
+          </select>
+        </div>
+        <div id="bulkMatchList" class="bulk-match-list"></div>
+      </div>
+
+      <div id="bulkProgressWrap" class="bulk-progress hidden">
+        <div class="bp-head">
+          <span id="bulkProgressText">กำลังนำเข้าข้อมูล...</span>
+          <b id="bulkProgressPct">0%</b>
+        </div>
+        <div class="bp-bar"><i id="bulkProgressBar" style="width:0%"></i></div>
+      </div>
+
       <div class="dlg-foot">
         <button class="btn" type="button" id="btnCancelBulk">ยกเลิก</button>
-        <button class="btn primary" type="submit"><svg class="ic"><use href="#i-save"/></svg>นำเข้ารายชื่อเข้าสู่ระบบ</button>
+        <button class="btn primary" type="submit" id="btnSubmitBulk"><svg class="ic"><use href="#i-save"/></svg>นำเข้าข้อมูลทั้งหมด</button>
       </div>
     </form>
   </div>
@@ -768,6 +831,6 @@ try {
 
 <div id="toast" class="toast" role="status" aria-live="polite"><svg class="ic"><use href="#i-check"/></svg><span></span></div>
 
-<script type="module" src="app.js?v=42"></script>
+<script type="module" src="app.js?v=43"></script>
 </body>
 </html>
