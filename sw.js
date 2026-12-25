@@ -1,4 +1,4 @@
-const APP_CACHE = 'nurse-room-v47';
+const APP_CACHE = 'nurse-room-v48';
 const MODEL_CACHE = 'nurse-models-v1';
 
 // Keep PRECACHE ultra-small (<1 MB) so updates install instantly without choking mobile 4G
@@ -6,7 +6,7 @@ const PRECACHE = [
   './',
   './index.html',
   './style.css?v=43',
-  './app.js?v=47',
+  './app.js?v=48',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
@@ -33,7 +33,7 @@ self.addEventListener('activate', (e) => {
       )),
       // Purge obsolete DB files from MODEL_CACHE (decrypted DB is cached directly in IndexedDB)
       caches.open(MODEL_CACHE).then((mc) => mc.keys().then((reqs) => Promise.all(
-        reqs.filter((r) => r.url.includes('/data/students.enc.')).map((r) => mc.delete(r)),
+        reqs.filter((r) => r.url.includes('/data/')).map((r) => mc.delete(r)),
       ))).catch(() => {}),
     ]).then(() => self.clients.claim()),
   );
@@ -62,9 +62,8 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // Let large encrypted binary DB stream directly from network (app.js caches decrypted DB in IndexedDB;
-  // avoiding res.clone() in SW prevents 40MB RAM spikes/stalls on mobile Safari/Chrome)
-  if (url.pathname.includes('/data/students.enc.')) {
+  // Let encrypted progressive DB chunks stream directly from network (app.js caches them cleanly in IndexedDB)
+  if (url.pathname.includes('/data/') && url.pathname.includes('.enc.')) {
     return;
   }
 
