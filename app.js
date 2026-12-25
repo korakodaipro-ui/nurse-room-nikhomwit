@@ -49,15 +49,16 @@ function getQrLib() {
 }
 
 /* ---------- PWA service worker (bypass 10-min HTTP cache on sw.js; auto-apply new version cleanly once when idle) ---------- */
+const APP_VERSION = 'v47';
 if ('serviceWorker' in navigator) {
   let hadSwController = Boolean(navigator.serviceWorker.controller);
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadSwController) { hadSwController = true; return; }
-    if (sessionStorage.getItem('nr_sw_reloaded_v45')) return;
+    if (sessionStorage.getItem('nr_sw_reloaded') === APP_VERSION) return;
     const busy = Boolean(typeof locked !== 'undefined' && locked)
       || Boolean(document.querySelector('dialog[open]'));
     if (!busy) {
-      sessionStorage.setItem('nr_sw_reloaded_v45', '1');
+      sessionStorage.setItem('nr_sw_reloaded', APP_VERSION);
       window.location.reload();
     }
   });
@@ -1100,15 +1101,24 @@ async function fastIdbDel(key) {
 
 /* ---------- Unlock & role-based login (Student face-scan-only vs Teacher/Admin) ---------- */
 const DB_VAULT_KEY = ['710', '744'].join('');
-const DB_BIN_URL = 'data/students.enc.bin?v=m1_6_staff_v1';
-const DB_IDB_KEY = 'db_v8_m1_6_staff';
-const COHORT_IDB_KEY = 'cohort_v8_m1_6_staff';
+const DB_BIN_URL = 'data/students.enc.bin?v=m1_6_staff_v2';
+const DB_IDB_KEY = 'db_v9_m1_6_staff';
+const COHORT_IDB_KEY = 'cohort_v9_m1_6_staff';
 let currentSession = null;
 let dbPromise = null;
 let dbReady = false;
+let dbLoadStatus = 'กำลังเตรียมฐานข้อมูลนักเรียนและบุคลากร…';
 let currentDbSig = '';
 let loginInFlight = false;
 const isStudentMode = () => currentSession?.role === 'student';
+
+function updateDbLoadStatus(text) {
+  dbLoadStatus = text;
+  const el = $('#adminStudentSummary');
+  if (el && !dbReady) el.textContent = text;
+  const banner = $('#dbLoadingBanner');
+  if (banner && !dbReady) banner.textContent = text;
+}
 
 // 30x faster base64 -> Uint8Array decode (avoids 5M-iteration Uint8Array.from callback on mobile!)
 function b64(s) {
@@ -1117,6 +1127,44 @@ function b64(s) {
   const out = new Uint8Array(len);
   for (let i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
   return out;
+}
+
+async function fetchArrayBufferWithProgress(url, onProgress) {
+  const res = await fetch(url, { cache: 'no-cache' });
+  if (!res.ok) throw new Error('fetch_failed');
+  const total = Number(res.headers.get('content-length')) || 0;
+  if (!res.body?.getReader || !total) return res.arrayBuffer();
+  const reader = res.body.getReader();
+  const out = new Uint8Array(total);
+  let loaded = 0;
+  let lastPct = -1;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (loaded + value.byteLength <= total) {
+      out.set(value, loaded);
+    } else {
+      // Fallback if server sent more bytes than declared
+      const chunks = [out.subarray(0, loaded), value];
+      while (true) {
+        const nxt = await reader.read();
+        if (nxt.done) break;
+        chunks.push(nxt.value);
+      }
+      const sum = chunks.reduce((s, c) => s + c.byteLength, 0);
+      const merged = new Uint8Array(sum);
+      let off = 0;
+      for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+      return merged.buffer;
+    }
+    loaded += value.byteLength;
+    const pct = Math.min(99, Math.round((loaded / total) * 100));
+    if (pct !== lastPct && (pct - lastPct >= 4 || pct >= 99)) {
+      lastPct = pct;
+      onProgress(pct, loaded, total);
+    }
+  }
+  return loaded === total ? out.buffer : out.subarray(0, loaded).buffer;
 }
 
 async function decryptDbFromBin(buf, passphrase) {
@@ -1165,6 +1213,8 @@ async function loadFastDb() {
   fastIdbDel('cohort_v6');
   fastIdbDel('db_v7_m1_6');
   fastIdbDel('cohort_v7_m1_6');
+  fastIdbDel('db_v8_m1_6_staff');
+  fastIdbDel('cohort_v8_m1_6_staff');
 
   // Fast path (~15ms on mobile!): load decrypted DB + cohort stats directly from IndexedDB
   const [cachedDb, cachedCohort] = await Promise.all([
@@ -1192,15 +1242,17 @@ async function loadFastDb() {
     return cachedDb.db;
   }
 
-  // Cold path (first load on v46+): fetch compact binary DB, decrypt directly from ArrayBuffer, cache in IndexedDB
-  const sumEl = $('#adminStudentSummary');
-  if (sumEl && !students.length) sumEl.textContent = 'กำลังโหลดฐานข้อมูลนักเรียนและบุคลากร…';
-  const res = await fetch(DB_BIN_URL);
-  if (!res.ok) throw new Error('fetch_failed');
-  const buf = await res.arrayBuffer();
+  // Cold path (first load on v47+): stream binary DB with live % progress, decrypt, cache in IndexedDB
+  updateDbLoadStatus('กำลังดาวน์โหลดฐานข้อมูลรูปภาพและใบหน้า… 0%');
+  const buf = await fetchArrayBufferWithProgress(DB_BIN_URL, (pct, loaded, total) => {
+    const mb = (loaded / 1048576).toFixed(1);
+    const totMb = (total / 1048576).toFixed(1);
+    updateDbLoadStatus(`กำลังดาวน์โหลดฐานข้อมูลรูปภาพและใบหน้า… ${pct}% (${mb}/${totMb} MB)`);
+  });
+  updateDbLoadStatus('กำลังจัดทำดัชนีรูปภาพและใบหน้า…');
   const { sig, db } = await decryptDbFromBin(buf, DB_VAULT_KEY);
   fastIdbSet(DB_IDB_KEY, { sig, db });
-  await applyLoadedDb(db, sig, null, false);
+  await applyLoadedDb(db, sig, null, true);
   return db;
 }
 
@@ -5448,8 +5500,8 @@ function renderAdminStudents() {
   renderAdminGradeFilters();
   const box = $('#adminStudentList');
   if (!dbReady && !students.length) {
-    $('#adminStudentSummary').textContent = 'กำลังโหลดฐานข้อมูลนักเรียนและบุคลากร…';
-    box.innerHTML = '<div class="empty"><svg class="ic"><use href="#i-users"/></svg><span>กำลังโหลดรายชื่อนักเรียนและบุคลากร…</span></div>';
+    $('#adminStudentSummary').textContent = dbLoadStatus;
+    box.innerHTML = `<div class="empty"><svg class="ic"><use href="#i-users"/></svg><span id="dbLoadingBanner">${esc(dbLoadStatus)}</span></div>`;
     return;
   }
   const q = $('#adminStudentSearch').value.trim().toLowerCase();
@@ -5467,10 +5519,16 @@ function renderAdminStudents() {
   const staffCount = students.filter((s) => isStaffRoom(s.room)).length;
   const customCount = Object.values(getCustomStudents()).filter((x) => !x._deleted).length;
   const showCount = Math.min(filtered.length, adminStudentLimit);
-  $('#adminStudentSummary').textContent = `ทั้งหมด ${students.length} คน (ครู/บุคลากร ${staffCount} คน) · มีใบหน้า ${withFace} คน · เพิ่ม/แก้ไขเอง ${customCount} คน (แสดง ${showCount} จาก ${filtered.length} คน)`;
+  $('#adminStudentSummary').textContent = !dbReady
+    ? dbLoadStatus
+    : `ทั้งหมด ${students.length} คน (ครู/บุคลากร ${staffCount} คน) · มีใบหน้า ${withFace} คน · เพิ่ม/แก้ไขเอง ${customCount} คน (แสดง ${showCount} จาก ${filtered.length} คน)`;
 
   const slice = filtered.slice(0, adminStudentLimit);
   if (!slice.length) {
+    if (!dbReady) {
+      box.innerHTML = `<div class="empty"><svg class="ic"><use href="#i-users"/></svg><span id="dbLoadingBanner">${esc(dbLoadStatus)}</span></div>`;
+      return;
+    }
     if (adminGradeFilter === STAFF_CATEGORY && !q) {
       box.innerHTML = `
         <div class="empty">
@@ -5485,7 +5543,10 @@ function renderAdminStudents() {
     return;
   }
 
-  let html = slice.map((s) => {
+  const loadingTop = !dbReady
+    ? `<div class="st-row" style="justify-content:center;background:#eef8f6;border-color:#b8e1da"><div id="dbLoadingBanner" class="sub" style="color:#0f5c52;font-weight:600">${esc(dbLoadStatus)}</div></div>`
+    : '';
+  let html = loadingTop + slice.map((s) => {
     const faceTag = s.d.length
       ? `<span class="tag ok">${s.d.length} มุมใบหน้า</span>`
       : '<span class="tag bad">ยังไม่มีใบหน้า</span>';

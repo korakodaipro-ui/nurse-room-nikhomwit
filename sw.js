@@ -1,4 +1,4 @@
-const APP_CACHE = 'nurse-room-v46';
+const APP_CACHE = 'nurse-room-v47';
 const MODEL_CACHE = 'nurse-models-v1';
 
 // Keep PRECACHE ultra-small (<1 MB) so updates install instantly without choking mobile 4G
@@ -6,7 +6,7 @@ const PRECACHE = [
   './',
   './index.html',
   './style.css?v=43',
-  './app.js?v=46',
+  './app.js?v=47',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
@@ -31,10 +31,9 @@ self.addEventListener('activate', (e) => {
       caches.keys().then((keys) => Promise.all(
         keys.filter((k) => k !== APP_CACHE && k !== MODEL_CACHE).map((k) => caches.delete(k)),
       )),
-      // Purge obsolete legacy DB files from MODEL_CACHE to save mobile storage
+      // Purge obsolete DB files from MODEL_CACHE (decrypted DB is cached directly in IndexedDB)
       caches.open(MODEL_CACHE).then((mc) => mc.keys().then((reqs) => Promise.all(
-        reqs.filter((r) => r.url.includes('/data/students.enc.json')
-          || (r.url.includes('/data/students.enc.bin') && !r.url.includes('v=m1_6_staff_v1'))).map((r) => mc.delete(r)),
+        reqs.filter((r) => r.url.includes('/data/students.enc.')).map((r) => mc.delete(r)),
       ))).catch(() => {}),
     ]).then(() => self.clients.claim()),
   );
@@ -63,17 +62,9 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // Compact encrypted binary student DB: exact versioned URL cache-first in persistent MODEL_CACHE
-  if (url.pathname.includes('/data/students.enc.bin')) {
-    e.respondWith(
-      caches.open(MODEL_CACHE).then(async (cache) => {
-        const cached = await cache.match(request);
-        if (cached) return cached;
-        const res = await fetch(request, { cache: 'no-cache' });
-        if (res.ok) cache.put(request, res.clone());
-        return res;
-      }),
-    );
+  // Let large encrypted binary DB stream directly from network (app.js caches decrypted DB in IndexedDB;
+  // avoiding res.clone() in SW prevents 40MB RAM spikes/stalls on mobile Safari/Chrome)
+  if (url.pathname.includes('/data/students.enc.')) {
     return;
   }
 
