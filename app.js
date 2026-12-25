@@ -1058,7 +1058,7 @@ async function loadFastDb() {
     // Quietly verify in background whether students.enc.json was updated (zero blocking!)
     setTimeout(async () => {
       try {
-        const res = await fetch('data/students.enc.json');
+        const res = await fetch('data/students.enc.json?db=m1_6_v1');
         if (!res.ok) return;
         const box = await res.json();
         const sig = `${box.salt}:${box.iv}`;
@@ -1073,7 +1073,7 @@ async function loadFastDb() {
   }
 
   // Cold path (first visit on device): fetch & decrypt once, then cache in IndexedDB forever
-  const res = await fetch('data/students.enc.json');
+  const res = await fetch('data/students.enc.json?db=m1_6_v1');
   if (!res.ok) throw new Error('fetch_failed');
   const box = await res.json();
   const sig = `${box.salt}:${box.iv}`;
