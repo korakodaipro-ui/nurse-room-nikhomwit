@@ -1,4 +1,4 @@
-const APP_CACHE = 'nurse-room-v44';
+const APP_CACHE = 'nurse-room-v45';
 const MODEL_CACHE = 'nurse-models-v1';
 
 // Keep PRECACHE ultra-small (<1 MB) so updates install instantly without choking mobile 4G
@@ -6,7 +6,7 @@ const PRECACHE = [
   './',
   './index.html',
   './style.css?v=43',
-  './app.js?v=44',
+  './app.js?v=45',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
@@ -19,19 +19,23 @@ const PRECACHE = [
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
-    caches.open(APP_CACHE).then((c) => c.addAll(PRECACHE)).then(() => self.skipWaiting()),
+    caches.open(APP_CACHE).then((c) => Promise.all(
+      PRECACHE.map((u) => fetch(u, { cache: 'no-cache' }).then((res) => (res.ok ? c.put(u, res) : null)).catch(() => null)),
+    )).then(() => self.skipWaiting()),
   );
 });
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(
-        keys
-          .filter((k) => k !== APP_CACHE && k !== MODEL_CACHE)
-          .map((k) => caches.delete(k)),
-      ))
-      .then(() => self.clients.claim()),
+    Promise.all([
+      caches.keys().then((keys) => Promise.all(
+        keys.filter((k) => k !== APP_CACHE && k !== MODEL_CACHE).map((k) => caches.delete(k)),
+      )),
+      // Purge obsolete legacy JSON DB files from MODEL_CACHE to save mobile storage
+      caches.open(MODEL_CACHE).then((mc) => mc.keys().then((reqs) => Promise.all(
+        reqs.filter((r) => r.url.includes('/data/students.enc.json')).map((r) => mc.delete(r)),
+      ))).catch(() => {}),
+    ]).then(() => self.clients.claim()),
   );
 });
 
@@ -58,26 +62,26 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // Encrypted student DB: Cache-First Stale-While-Revalidate in persistent MODEL_CACHE
-  if (url.pathname.includes('/data/students.enc.json')) {
+  // Compact encrypted binary student DB: exact versioned URL cache-first in persistent MODEL_CACHE
+  if (url.pathname.includes('/data/students.enc.bin')) {
     e.respondWith(
       caches.open(MODEL_CACHE).then(async (cache) => {
         const cached = await cache.match(request);
-        const netTask = fetch(request).then((res) => {
-          if (res.ok) cache.put(request, res.clone());
-          return res;
-        }).catch(() => cached);
-        return cached || netTask;
+        if (cached) return cached;
+        const res = await fetch(request, { cache: 'no-cache' });
+        if (res.ok) cache.put(request, res.clone());
+        return res;
       }),
     );
     return;
   }
 
-  // App shell (index.html, versioned style.css?v=42, app.js?v=42): network-first with 4s fallback to exact cache match
+  // App shell (HTML / versioned CSS / JS): network-first bypassing GitHub Pages 10-min HTTP cache on HTML
+  const isHtml = request.mode === 'navigate' || url.pathname.endsWith('/') || url.pathname.endsWith('.html');
   e.respondWith(
     caches.open(APP_CACHE).then(async (cache) => {
       const cached = await cache.match(request);
-      const netFetch = fetch(request).then((res) => {
+      const netFetch = fetch(isHtml ? new Request(request.url, { cache: 'no-cache' }) : request).then((res) => {
         if (res.ok) cache.put(request, res.clone());
         return res;
       });
