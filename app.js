@@ -554,6 +554,34 @@ function filterValid512(list) {
   ));
 }
 
+const STAFF_CATEGORY = 'ครู / บุคลากร';
+const STAFF_ROOM_ORDER = [
+  'ผู้บริหาร',
+  'ครู / ภาษาไทย',
+  'ครู / คณิตศาสตร์',
+  'ครู / วิทยาศาสตร์และเทคโนโลยี',
+  'ครู / ศูนย์เทคโนโลยีสารสนเทศ',
+  'ครู / การงานอาชีพ',
+  'ครู / ศิลปะ',
+  'ครู / สังคมศึกษาฯ',
+  'ครู / ภาษาต่างประเทศ',
+  'ครู / สุขศึกษาและพลศึกษา',
+  'ครู / กิจกรรมพัฒนาผู้เรียน',
+  'เจ้าหน้าที่ธุรการ',
+  'ลูกจ้างชั่วคราว',
+];
+function isStaffRoom(room) {
+  return /^(ครู|บุคลากร|อาจารย์|ผู้บริหาร|ฝ่ายบริหาร|เจ้าหน้าที่|ลูกจ้าง|พนักงาน|นักการ)/.test(String(room || '').trim());
+}
+function staffTypeBadge(room) {
+  const r = String(room || '').trim();
+  if (!isStaffRoom(r)) return '';
+  if (/^(ผู้บริหาร|ฝ่ายบริหาร)/.test(r)) return '<span class="tag pri">ผู้บริหาร</span>';
+  if (/^เจ้าหน้าที่/.test(r)) return '<span class="tag info">เจ้าหน้าที่</span>';
+  if (/^(ลูกจ้าง|พนักงาน|นักการ)/.test(r)) return '<span class="tag warn">ลูกจ้างชั่วคราว</span>';
+  return '<span class="tag info">ครู</span>';
+}
+
 function rebuildStudentIndex(cachedCohort = null) {
   const custom = getCustomStudents();
   const merged = new Map();
@@ -609,9 +637,17 @@ function rebuildStudentIndex(cachedCohort = null) {
   }
 
   students = [...merged.values()].sort((a, b) => {
+    const sa = isStaffRoom(a.room) ? 1 : 0;
+    const sb = isStaffRoom(b.room) ? 1 : 0;
+    if (sa !== sb) return sa - sb;
+    if (sa === 1) {
+      const ia = STAFF_ROOM_ORDER.indexOf(a.room);
+      const ib = STAFF_ROOM_ORDER.indexOf(b.room);
+      if (ia !== ib && (ia !== -1 || ib !== -1)) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    }
     const rc = a.room.localeCompare(b.room, 'th', { numeric: true });
     if (rc !== 0) return rc;
-    return (Number(a.no) || 999) - (Number(b.no) || 999) || a.code.localeCompare(b.code);
+    return (Number(a.no) || 999) - (Number(b.no) || 999) || a.code.localeCompare(b.code, 'th', { numeric: true });
   });
 
   byCode = new Map();
@@ -1064,9 +1100,9 @@ async function fastIdbDel(key) {
 
 /* ---------- Unlock & role-based login (Student face-scan-only vs Teacher/Admin) ---------- */
 const DB_VAULT_KEY = ['710', '744'].join('');
-const DB_BIN_URL = 'data/students.enc.bin?v=m1_6_v2';
-const DB_IDB_KEY = 'db_v7_m1_6';
-const COHORT_IDB_KEY = 'cohort_v7_m1_6';
+const DB_BIN_URL = 'data/students.enc.bin?v=m1_6_staff_v1';
+const DB_IDB_KEY = 'db_v8_m1_6_staff';
+const COHORT_IDB_KEY = 'cohort_v8_m1_6_staff';
 let currentSession = null;
 let dbPromise = null;
 let dbReady = false;
@@ -1119,16 +1155,18 @@ async function applyLoadedDb(db, sig, cachedCohort = null, isRefresh = false) {
     try { renderAdminStudents(); } catch {}
     try { renderRest(); } catch {}
     try { renderHistory(); } catch {}
-    if (isRefresh) toast(`อัปเดตฐานข้อมูลนักเรียนครบ ${students.length.toLocaleString('th-TH')} คนแล้ว`, 'ok');
+    if (isRefresh) toast(`อัปเดตฐานข้อมูลนักเรียนและบุคลากรครบ ${students.length.toLocaleString('th-TH')} คนแล้ว`, 'ok');
   }
 }
 
 async function loadFastDb() {
-  // Purge obsolete v6 IndexedDB entries so old 754-student DB never lingers
+  // Purge obsolete IndexedDB entries so old DB snapshots never linger on mobile
   fastIdbDel('db_v6');
   fastIdbDel('cohort_v6');
+  fastIdbDel('db_v7_m1_6');
+  fastIdbDel('cohort_v7_m1_6');
 
-  // Fast path (~15ms on mobile!): load decrypted M.1-M.6 DB + cohort stats directly from IndexedDB
+  // Fast path (~15ms on mobile!): load decrypted DB + cohort stats directly from IndexedDB
   const [cachedDb, cachedCohort] = await Promise.all([
     fastIdbGet(DB_IDB_KEY),
     fastIdbGet(COHORT_IDB_KEY),
@@ -1154,9 +1192,9 @@ async function loadFastDb() {
     return cachedDb.db;
   }
 
-  // Cold path (first load on v45+): fetch compact binary DB, decrypt directly from ArrayBuffer, cache in IndexedDB
+  // Cold path (first load on v46+): fetch compact binary DB, decrypt directly from ArrayBuffer, cache in IndexedDB
   const sumEl = $('#adminStudentSummary');
-  if (sumEl && !students.length) sumEl.textContent = 'กำลังโหลดฐานข้อมูลนักเรียน ม.1–ม.6 (2,298 คน)…';
+  if (sumEl && !students.length) sumEl.textContent = 'กำลังโหลดฐานข้อมูลนักเรียนและบุคลากร…';
   const res = await fetch(DB_BIN_URL);
   if (!res.ok) throw new Error('fetch_failed');
   const buf = await res.arrayBuffer();
@@ -3619,7 +3657,7 @@ function selectStudent(s, info) {
   $('#stPhoto').alt = s.name;
   $('#stName').textContent = s.name;
   $('#stMeta').textContent = `รหัส ${s.code} · ${s.room}${s.no ? ` เลขที่ ${s.no}` : ''}`;
-  $('#stAdvisor').textContent = s.advisor ? `ครูที่ปรึกษา: ${s.advisor}` : '';
+  $('#stAdvisor').textContent = s.advisor ? `${isStaffRoom(s.room) ? 'ตำแหน่ง' : 'ครูที่ปรึกษา'}: ${s.advisor}` : '';
 
   const mt = $('#stMatch');
   const isFaceScan = String(info.method || '').startsWith('สแกน');
@@ -4711,7 +4749,7 @@ function openDetailModal(id, editMode = false) {
       <div>
         <div class="st-name">${seq ? `<span class="tag seq" style="margin-right:6px">ลำดับที่ ${seq}</span>` : ''}${esc(rec.name)}</div>
         <div class="st-meta">รหัส ${esc(rec.code)} · ${esc(rec.room)} · วันที่ ${esc(thaiFullFromISO(rec.date))}</div>
-        ${(rec.advisor || s?.advisor) ? `<div class="st-advisor">ครูที่ปรึกษา: ${esc(rec.advisor || s?.advisor)}</div>` : ''}
+        ${(rec.advisor || s?.advisor) ? `<div class="st-advisor">${isStaffRoom(rec.room || s?.room) ? 'ตำแหน่ง' : 'ครูที่ปรึกษา'}: ${esc(rec.advisor || s?.advisor)}</div>` : ''}
       </div>
     </div>
 
@@ -5337,10 +5375,6 @@ function renderAdminView() {
 }
 
 /* ---- Admin Tab 1: Students & Staff CRUD + Grade Filters + Bulk CSV ---- */
-const STAFF_CATEGORY = 'ครู / บุคลากร';
-function isStaffRoom(room) {
-  return /^(ครู|บุคลากร|อาจารย์|ผู้บริหาร|เจ้าหน้าที่)/.test(String(room || '').trim());
-}
 function studentGrade(room) {
   if (isStaffRoom(room)) return STAFF_CATEGORY;
   const m = String(room || '').match(/^(ม\.\d+|ป\.\d+)/);
@@ -5386,10 +5420,17 @@ function renderAdminGradeFilters() {
         if (studentGrade(s.room) !== adminGradeFilter) continue;
         rCounts.set(s.room, (rCounts.get(s.room) || 0) + 1);
       }
-      const rooms = [...rCounts.keys()].sort((a, b) => a.localeCompare(b, 'th', { numeric: true }));
+      const rooms = [...rCounts.keys()].sort((a, b) => {
+        if (adminGradeFilter === STAFF_CATEGORY) {
+          const ia = STAFF_ROOM_ORDER.indexOf(a);
+          const ib = STAFF_ROOM_ORDER.indexOf(b);
+          if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+        }
+        return a.localeCompare(b, 'th', { numeric: true });
+      });
       if (adminRoomFilter !== 'all' && !rCounts.has(adminRoomFilter)) adminRoomFilter = 'all';
       rbox.hidden = rooms.length <= 1;
-      const allLbl = adminGradeFilter === STAFF_CATEGORY ? 'ทุกกลุ่มงาน' : 'ทุกห้อง';
+      const allLbl = adminGradeFilter === STAFF_CATEGORY ? 'ทุกประเภทบุคลากร' : 'ทุกห้อง';
       rbox.innerHTML = [
         `<button type="button" class="${adminRoomFilter === 'all' ? 'active' : ''}" data-rf="all">${allLbl} (${counts.get(adminGradeFilter) || 0})</button>`,
         ...rooms.map((rm) => `<button type="button" class="${adminRoomFilter === rm ? 'active' : ''}" data-rf="${esc(rm)}">${esc(rm)} (${rCounts.get(rm)})</button>`),
@@ -5405,6 +5446,12 @@ function renderAdminGradeFilters() {
 
 function renderAdminStudents() {
   renderAdminGradeFilters();
+  const box = $('#adminStudentList');
+  if (!dbReady && !students.length) {
+    $('#adminStudentSummary').textContent = 'กำลังโหลดฐานข้อมูลนักเรียนและบุคลากร…';
+    box.innerHTML = '<div class="empty"><svg class="ic"><use href="#i-users"/></svg><span>กำลังโหลดรายชื่อนักเรียนและบุคลากร…</span></div>';
+    return;
+  }
   const q = $('#adminStudentSearch').value.trim().toLowerCase();
   const filtered = students.filter((s) => {
     if (adminGradeFilter !== 'all' && studentGrade(s.room) !== adminGradeFilter) return false;
@@ -5422,7 +5469,6 @@ function renderAdminStudents() {
   const showCount = Math.min(filtered.length, adminStudentLimit);
   $('#adminStudentSummary').textContent = `ทั้งหมด ${students.length} คน (ครู/บุคลากร ${staffCount} คน) · มีใบหน้า ${withFace} คน · เพิ่ม/แก้ไขเอง ${customCount} คน (แสดง ${showCount} จาก ${filtered.length} คน)`;
 
-  const box = $('#adminStudentList');
   const slice = filtered.slice(0, adminStudentLimit);
   if (!slice.length) {
     if (adminGradeFilter === STAFF_CATEGORY && !q) {
@@ -5443,7 +5489,7 @@ function renderAdminStudents() {
     const faceTag = s.d.length
       ? `<span class="tag ok">${s.d.length} มุมใบหน้า</span>`
       : '<span class="tag bad">ยังไม่มีใบหน้า</span>';
-    const staffTag = isStaffRoom(s.room) ? '<span class="tag info">ครู/บุคลากร</span>' : '';
+    const staffTag = staffTypeBadge(s.room);
     const customTag = s.custom ? '<span class="tag pri">ปรับแต่ง</span>' : '';
     const allergyTag = (s.allergy || s.chronic) ? '<span class="tag warn">แพ้ยา/โรค</span>' : '';
     return `
@@ -6422,11 +6468,11 @@ function updateEnrollUI() {
   $('#btnEnrollClearFaces').classList.toggle('hidden', enrollDescriptors.length === 0);
 }
 
-const KNOWN_PREFIXES = ['ว่าที่ ร.ต.', 'รอง ผอ.', 'นางสาว', 'เด็กชาย', 'เด็กหญิง', 'นาย', 'นาง', 'ครู', 'ผอ.'];
+const KNOWN_PREFIXES = ['ว่าที่ร้อยตรีหญิง', 'ว่าที่ร้อยตรี', 'ว่าที่ ร.ต.หญิง', 'ว่าที่ ร.ต.', 'รอง ผอ.', 'นางสาว', 'เด็กชาย', 'เด็กหญิง', 'Miss', 'Ms.', 'Mr.', 'นาย', 'นาง', 'ครู', 'ผอ.'];
 const STUDENT_PREFIXES = ['นาย', 'นางสาว', 'เด็กชาย', 'เด็กหญิง'];
-const STAFF_PREFIXES = ['ครู', 'นาย', 'นางสาว', 'นาง', 'ว่าที่ ร.ต.', 'ผอ.', 'รอง ผอ.'];
+const STAFF_PREFIXES = ['นาย', 'นางสาว', 'นาง', 'ว่าที่ ร.ต.', 'ว่าที่ ร.ต.หญิง', 'ครู', 'Miss'];
 const STUDENT_ROOM_CHIPS = ['ม.1/', 'ม.2/', 'ม.3/', 'ม.4/', 'ม.5/', 'ม.6/'];
-const STAFF_DEPT_CHIPS = ['ครู / บุคลากร', 'ครู / วิทย์-คณิต', 'ครู / ภาษาไทย', 'ครู / ต่างประเทศ', 'ครู / สังคม', 'ฝ่ายบริหาร', 'เจ้าหน้าที่'];
+const STAFF_DEPT_CHIPS = STAFF_ROOM_ORDER;
 
 function splitName(fullName) {
   const txt = String(fullName || '').trim();
@@ -6502,16 +6548,17 @@ function applyPersonCategoryUI(cat, isNew = false) {
   }
   $('#sfCode').required = false;
   $('#sfCode').placeholder = isStaff ? 'เช่น T001 (ไม่รู้เว้นว่างได้)' : 'เช่น 15999 (ไม่รู้เว้นว่างได้)';
-  if ($('#sfRoomLabel')) $('#sfRoomLabel').textContent = isStaff ? 'ตำแหน่ง / กลุ่มสาระ *' : 'ชั้น / ห้อง *';
+  if ($('#sfRoomLabel')) $('#sfRoomLabel').textContent = isStaff ? 'ประเภท / กลุ่มสาระ *' : 'ชั้น / ห้อง *';
   $('#sfRoom').placeholder = isStaff ? 'เลือกกลุ่มงานด้านบน หรือพิมพ์เอง' : 'แตะระดับชั้นด้านบนแล้วพิมพ์เลขห้อง เช่น ม.1/5';
   $('#sfNoField')?.classList.toggle('hidden', isStaff);
-  $('#sfAdvisorField')?.classList.toggle('hidden', isStaff);
+  if ($('#sfAdvisorLabel')) $('#sfAdvisorLabel').textContent = isStaff ? 'ตำแหน่ง / หน้าที่' : 'ครูที่ปรึกษา';
+  if ($('#sfAdvisor')) $('#sfAdvisor').placeholder = isStaff ? 'เช่น ครูชำนาญการพิเศษ, เจ้าหน้าที่ธุรการ, พนักงานขับรถ' : 'ชื่อครูที่ปรึกษา (ถ้ามี)';
   if ($('#sfPhoneLabel')) $('#sfPhoneLabel').textContent = isStaff ? 'เบอร์ติดต่อส่วนตัว / ฉุกเฉิน' : 'เบอร์ติดต่อผู้ปกครอง / ฉุกเฉิน';
   if (isNew) {
     $('#studentModalTitle').textContent = isStaff ? 'เพิ่มครู / บุคลากรใหม่' : 'เพิ่มนักเรียนใหม่';
     if (isStaff && !$('#sfRoom').value.trim()) $('#sfRoom').value = STAFF_CATEGORY;
     if (!isStaff && isStaffRoom($('#sfRoom').value)) $('#sfRoom').value = '';
-    if (isStaff && (!$('#sfFullName').value.trim() || $('#sfPrefix').value === 'เด็กชาย' || $('#sfPrefix').value === 'เด็กหญิง')) $('#sfPrefix').value = 'ครู';
+    if (isStaff && (!$('#sfFullName').value.trim() || $('#sfPrefix').value === 'เด็กชาย' || $('#sfPrefix').value === 'เด็กหญิง')) $('#sfPrefix').value = 'นาย';
     if (!isStaff && !STUDENT_PREFIXES.includes($('#sfPrefix').value)) $('#sfPrefix').value = 'นาย';
   }
   renderEnrollQuickChips(isStaff);
@@ -6765,14 +6812,15 @@ function savePersonFromModal(addNext = false) {
 
   const pref = $('#sfPrefix').value;
   const hasPref = KNOWN_PREFIXES.some((p) => rawName.startsWith(p));
-  const fullName = hasPref ? rawName : `${pref}${pref.endsWith('.') ? ' ' : ''}${rawName}`.trim();
+  const needsSpace = pref.endsWith('.') || /^[A-Za-z]+$/.test(pref);
+  const fullName = hasPref ? rawName : `${pref}${needsSpace ? ' ' : ''}${rawName}`.trim();
   const finalRoom = isStaff ? room : normalizeRoom(room);
   const record = {
     code,
     name: fullName,
     room: finalRoom,
     no: isStaff ? '' : ($('#sfNo').value ? Number($('#sfNo').value) : ''),
-    advisor: isStaff ? '' : $('#sfAdvisor').value.trim(),
+    advisor: $('#sfAdvisor').value.trim(),
     allergy: $('#sfAllergy').value.trim(),
     chronic: $('#sfChronic').value.trim(),
     phone: $('#sfPhone').value.trim(),

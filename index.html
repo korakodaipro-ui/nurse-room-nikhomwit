@@ -167,7 +167,7 @@ try {
 
       <div class="search" id="searchWrap">
         <span class="input-icon"><svg class="ic"><use href="#i-search"/></svg>
-          <input id="search" type="search" enterkeyhint="search" autocomplete="off" placeholder="ค้นหาชื่อ เลขประจำตัว หรือห้องเรียน">
+          <input id="search" type="search" enterkeyhint="search" autocomplete="off" placeholder="ค้นหาชื่อ รหัส ห้องเรียน หรือครู/บุคลากร">
           <button class="cmd-kbd" id="btnCmdHint" type="button" title="เปิดค้นหาด่วน (Ctrl+K)">Ctrl K</button>
           <button class="search-clear hidden" id="btnSearchClear" type="button" aria-label="ล้างคำค้น"><svg class="ic"><use href="#i-x"/></svg></button></span>
         <div id="searchResults" class="search-results hidden" role="listbox"></div>
@@ -641,7 +641,7 @@ try {
           <div class="grid-form more-body">
             <label class="field" id="sfNoField"><span class="field-label">เลขที่</span>
               <input id="sfNo" class="input" type="number" min="1" max="99" placeholder="เช่น 12"></label>
-            <label class="field" id="sfAdvisorField"><span class="field-label">ครูที่ปรึกษา</span>
+            <label class="field" id="sfAdvisorField"><span class="field-label" id="sfAdvisorLabel">ครูที่ปรึกษา</span>
               <input id="sfAdvisor" class="input" placeholder="ชื่อครูที่ปรึกษา (ถ้ามี)"></label>
             <label class="field"><span class="field-label">ประวัติแพ้ยา / แพ้อาหาร</span>
               <input id="sfAllergy" class="input" placeholder="เช่น แพ้เพนิซิลลิน"></label>
@@ -831,6 +831,6 @@ try {
 
 <div id="toast" class="toast" role="status" aria-live="polite"><svg class="ic"><use href="#i-check"/></svg><span></span></div>
 
-<script type="module" src="app.js?v=45"></script>
+<script type="module" src="app.js?v=46"></script>
 </body>
 </html>

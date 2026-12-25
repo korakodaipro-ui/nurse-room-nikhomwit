@@ -1,4 +1,4 @@
-const APP_CACHE = 'nurse-room-v45';
+const APP_CACHE = 'nurse-room-v46';
 const MODEL_CACHE = 'nurse-models-v1';
 
 // Keep PRECACHE ultra-small (<1 MB) so updates install instantly without choking mobile 4G
@@ -6,7 +6,7 @@ const PRECACHE = [
   './',
   './index.html',
   './style.css?v=43',
-  './app.js?v=45',
+  './app.js?v=46',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
@@ -31,9 +31,10 @@ self.addEventListener('activate', (e) => {
       caches.keys().then((keys) => Promise.all(
         keys.filter((k) => k !== APP_CACHE && k !== MODEL_CACHE).map((k) => caches.delete(k)),
       )),
-      // Purge obsolete legacy JSON DB files from MODEL_CACHE to save mobile storage
+      // Purge obsolete legacy DB files from MODEL_CACHE to save mobile storage
       caches.open(MODEL_CACHE).then((mc) => mc.keys().then((reqs) => Promise.all(
-        reqs.filter((r) => r.url.includes('/data/students.enc.json')).map((r) => mc.delete(r)),
+        reqs.filter((r) => r.url.includes('/data/students.enc.json')
+          || (r.url.includes('/data/students.enc.bin') && !r.url.includes('v=m1_6_staff_v1'))).map((r) => mc.delete(r)),
       ))).catch(() => {}),
     ]).then(() => self.clients.claim()),
   );
