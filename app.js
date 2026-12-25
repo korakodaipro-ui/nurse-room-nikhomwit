@@ -49,7 +49,7 @@ function getQrLib() {
 }
 
 /* ---------- PWA service worker (bypass 10-min HTTP cache on sw.js; auto-apply new version cleanly once when idle) ---------- */
-const APP_VERSION = 'v48';
+const APP_VERSION = 'v49';
 if ('serviceWorker' in navigator) {
   let hadSwController = Boolean(navigator.serviceWorker.controller);
   navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -642,6 +642,7 @@ function rebuildStudentIndex(cachedCohort = null) {
     const ovU = filterValid512(ov.u);
     const ovName = String(ov.name || '').trim();
     const useBaseName = Boolean(prev.name && (!ovName || /^นักเรียน\s+ม\./.test(ovName)));
+    const cleanOvPhoto = (ov.photo && !String(ov.photo).startsWith('blob:')) ? ov.photo : '';
     merged.set(code, {
       ...prev,
       ...ov,
@@ -652,7 +653,7 @@ function rebuildStudentIndex(cachedCohort = null) {
       allergy: ov.allergy ?? prev.allergy ?? '',
       chronic: ov.chronic ?? prev.chronic ?? '',
       phone: ov.phone ?? prev.phone ?? '',
-      photo: ov.photo || prev.photo || '',
+      photo: cleanOvPhoto || prev.photo || '',
       // Keep base ArcFace 512-d vectors if an older custom override only had legacy 128-d vectors
       d: ovD.length ? ovD : (prev.d || []),
       w: ovW.length ? ovW : (prev.w || []),
@@ -1175,37 +1176,33 @@ async function fetchArrayBufferWithProgress(url, onProgress) {
   const res = await fetch(url, { cache: 'no-cache' });
   if (!res.ok) throw new Error(`fetch_failed:${res.status}`);
   const total = Number(res.headers.get('content-length')) || 0;
-  if (!res.body?.getReader || !total) return res.arrayBuffer();
+  if (!res.body?.getReader) return res.arrayBuffer();
   const reader = res.body.getReader();
-  const out = new Uint8Array(total);
+  const chunks = [];
   let loaded = 0;
   let lastPct = -1;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (loaded + value.byteLength <= total) {
-      out.set(value, loaded);
-    } else {
-      const chunks = [out.subarray(0, loaded), value];
-      while (true) {
-        const nxt = await reader.read();
-        if (nxt.done) break;
-        chunks.push(nxt.value);
+    if (value?.byteLength) {
+      chunks.push(value);
+      loaded += value.byteLength;
+      if (total > 0) {
+        const pct = Math.min(99, Math.round((loaded / total) * 100));
+        if (pct !== lastPct && (pct - lastPct >= 3 || pct >= 99)) {
+          lastPct = pct;
+          onProgress(pct, loaded, Math.max(total, loaded));
+        }
       }
-      const sum = chunks.reduce((s, c) => s + c.byteLength, 0);
-      const merged = new Uint8Array(sum);
-      let off = 0;
-      for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
-      return merged.buffer;
-    }
-    loaded += value.byteLength;
-    const pct = Math.min(99, Math.round((loaded / total) * 100));
-    if (pct !== lastPct && (pct - lastPct >= 3 || pct >= 99)) {
-      lastPct = pct;
-      onProgress(pct, loaded, total);
     }
   }
-  return loaded === total ? out.buffer : out.subarray(0, loaded).buffer;
+  const merged = new Uint8Array(loaded);
+  let off = 0;
+  for (const c of chunks) {
+    merged.set(c, off);
+    off += c.byteLength;
+  }
+  return merged.buffer;
 }
 
 async function getDerivedAesKey(passphrase, saltB64, iter) {
@@ -1238,6 +1235,18 @@ function refreshVisibleLists() {
     try { renderAdminStudents(); } catch {}
     try { renderRest(); } catch {}
     try { renderHistory(); } catch {}
+    try {
+      if (locked) {
+        const fresh = byCode.get(locked.code);
+        if (fresh) {
+          locked = fresh;
+          if ($('#stPhoto')) $('#stPhoto').src = fresh.photo || AVATAR_FALLBACK;
+        }
+      }
+      if (!$('#searchResults')?.classList.contains('hidden') && $('#search')?.value.trim()) {
+        renderSearch();
+      }
+    } catch {}
   }
 }
 
@@ -1375,48 +1384,54 @@ async function loadFastDb() {
   }
 
   const [cachedRoster, cachedAvatars, cachedVectors, cachedCohort] = await Promise.all([
-    fastIdbGet(ROSTER_IDB_KEY),
-    fastIdbGet(AVATARS_IDB_KEY),
-    fastIdbGet(VECTORS_IDB_KEY),
-    fastIdbGet(COHORT_IDB_KEY),
+    rosterReady ? null : fastIdbGet(ROSTER_IDB_KEY),
+    avatarsReady ? null : fastIdbGet(AVATARS_IDB_KEY),
+    dbReady ? null : fastIdbGet(VECTORS_IDB_KEY),
+    dbReady ? null : fastIdbGet(COHORT_IDB_KEY),
   ]);
 
   // Stage 1: Roster (~220 KB -> <1s even on slow mobile!)
-  let buildId = '';
-  if (cachedRoster?.data?.rows?.length) {
-    buildId = cachedRoster.buildId || cachedRoster.data.buildId || '';
-    applyRosterData(cachedRoster.data);
-  } else {
-    updateDbLoadStatus('กำลังโหลดรายชื่อนักเรียนและบุคลากร (0.2 MB)…');
-    const rBuf = await fetchStageWithRetry(DB_ROSTER_URL, 'กำลังโหลดรายชื่อ…');
-    const { header, plainBuf } = await decryptEnvelopeToBuffer(rBuf, DB_VAULT_KEY);
-    const data = JSON.parse(new TextDecoder().decode(plainBuf));
-    buildId = header.buildId || data.buildId || '';
-    fastIdbSet(ROSTER_IDB_KEY, { buildId, data });
-    applyRosterData(data);
+  let buildId = currentDbSig;
+  if (!rosterReady) {
+    if (cachedRoster?.data?.rows?.length) {
+      buildId = cachedRoster.buildId || cachedRoster.data.buildId || '';
+      applyRosterData(cachedRoster.data);
+    } else {
+      updateDbLoadStatus('กำลังโหลดรายชื่อนักเรียนและบุคลากร (0.2 MB)…');
+      const rBuf = await fetchStageWithRetry(DB_ROSTER_URL, 'กำลังโหลดรายชื่อ…');
+      const { header, plainBuf } = await decryptEnvelopeToBuffer(rBuf, DB_VAULT_KEY);
+      const data = JSON.parse(new TextDecoder().decode(plainBuf));
+      buildId = header.buildId || data.buildId || '';
+      fastIdbSet(ROSTER_IDB_KEY, { buildId, data });
+      applyRosterData(data);
+    }
   }
 
   // Stage 2: Avatars (~3.25 MB raw 72x72 JPEG -> pops in all 2,361 photos fast!)
-  if (cachedAvatars?.buf && cachedAvatars.buildId === buildId) {
-    applyAvatarsBuffer(cachedAvatars.buf);
-  } else {
-    updateDbLoadStatus('โหลดรายชื่อครบแล้ว · กำลังโหลดรูปภาพ 0%');
-    const aBuf = await fetchStageWithRetry(DB_AVATARS_URL, 'โหลดรายชื่อครบแล้ว · กำลังโหลดรูปภาพ');
-    const { plainBuf } = await decryptEnvelopeToBuffer(aBuf, DB_VAULT_KEY);
-    fastIdbSet(AVATARS_IDB_KEY, { buildId, buf: plainBuf });
-    applyAvatarsBuffer(plainBuf);
+  if (!avatarsReady) {
+    if (cachedAvatars?.buf && cachedAvatars.buildId === buildId) {
+      applyAvatarsBuffer(cachedAvatars.buf);
+    } else {
+      updateDbLoadStatus('โหลดรายชื่อครบแล้ว · กำลังโหลดรูปภาพ 0%');
+      const aBuf = await fetchStageWithRetry(DB_AVATARS_URL, 'โหลดรายชื่อครบแล้ว · กำลังโหลดรูปภาพ');
+      const { plainBuf } = await decryptEnvelopeToBuffer(aBuf, DB_VAULT_KEY);
+      fastIdbSet(AVATARS_IDB_KEY, { buildId, buf: plainBuf });
+      applyAvatarsBuffer(plainBuf);
+    }
   }
 
   // Stage 3: Int8 ArcFace Vectors (~5.0 MB -> streams quietly in background while photos are already visible!)
-  if (cachedVectors?.buf && cachedVectors.buildId === buildId) {
-    applyVectorsBuffer(cachedVectors.buf, cachedCohort, false);
-  } else {
-    updateDbLoadStatus('โหลดรูปภาพครบแล้ว · กำลังเตรียมระบบสแกนใบหน้า 0%');
-    const vBuf = await fetchStageWithRetry(DB_VECTORS_URL, 'โหลดรูปภาพครบแล้ว · กำลังเตรียมระบบสแกนใบหน้า');
-    updateDbLoadStatus('กำลังจัดทำดัชนีใบหน้า…');
-    const { plainBuf } = await decryptEnvelopeToBuffer(vBuf, DB_VAULT_KEY);
-    fastIdbSet(VECTORS_IDB_KEY, { buildId, buf: plainBuf });
-    applyVectorsBuffer(plainBuf, null, true);
+  if (!dbReady) {
+    if (cachedVectors?.buf && cachedVectors.buildId === buildId) {
+      applyVectorsBuffer(cachedVectors.buf, cachedCohort, false);
+    } else {
+      updateDbLoadStatus('โหลดรูปภาพครบแล้ว · กำลังเตรียมระบบสแกนใบหน้า 0%');
+      const vBuf = await fetchStageWithRetry(DB_VECTORS_URL, 'โหลดรูปภาพครบแล้ว · กำลังเตรียมระบบสแกนใบหน้า');
+      updateDbLoadStatus('กำลังจัดทำดัชนีใบหน้า…');
+      const { plainBuf } = await decryptEnvelopeToBuffer(vBuf, DB_VAULT_KEY);
+      fastIdbSet(VECTORS_IDB_KEY, { buildId, buf: plainBuf });
+      applyVectorsBuffer(plainBuf, null, true);
+    }
   }
   return baseStudents;
 }
@@ -3716,7 +3731,7 @@ $('#photoScanInput').addEventListener('change', async (e) => {
   if (!file) return;
   setCamStatus('กำลังวิเคราะห์ใบหน้าจากภาพถ่าย…', '');
   try {
-    await preloadModels();
+    await Promise.all([preloadModels(), prefetchDb()]);
     let srcEl = null;
     let sw = 0, sh = 0;
     let bitmap = null;
@@ -6596,11 +6611,11 @@ $('#bulkForm').addEventListener('submit', async (e) => {
     if (progBar) progBar.style.width = `${pct}%`;
 
     const prev = byCode.get(r.code) || {};
-    let photo = prev.photo || '';
-    let d = Array.isArray(prev.d) ? [...prev.d] : [];
-    let w = Array.isArray(prev.w) ? [...prev.w] : [];
-    let u = Array.isArray(prev.u) ? [...prev.u] : [];
-    let g = prev.g || null;
+    let photo = persistPhotoOf(prev);
+    let d = serializeVecsQ16(prev.d);
+    let w = serializeVecsQ16(prev.w);
+    let u = serializeVecsQ16(prev.u);
+    let g = Array.isArray(prev.g) ? [...prev.g] : null;
 
     const ph = bulkMatches.get(r._key);
     if (ph) {
@@ -6628,12 +6643,14 @@ $('#bulkForm').addEventListener('submit', async (e) => {
     }
 
     const rec = {
-      ...prev,
       code: r.code,
       name: r.name,
       room: r.room || prev.room || (bulkCategory === 'staff' ? STAFF_CATEGORY : ''),
       no: bulkCategory === 'staff' ? '' : (r.no || prev.no || ''),
       advisor: r.advisor || prev.advisor || '',
+      allergy: prev.allergy || '',
+      chronic: prev.chronic || '',
+      phone: prev.phone || '',
       photo,
       d,
       w,
