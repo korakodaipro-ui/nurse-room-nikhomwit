@@ -1848,8 +1848,8 @@ dialog[open] { animation: pop .22s var(--ease); }
   .idle p { margin: 0; font-size: 13.5px; max-width: 290px; line-height: 1.55; }
   .sheet-scroll { padding: 16px 20px; }
   .sheet-foot { padding: 14px 20px; border-radius: 0 0 24px 24px; }
-  .types { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
-  .type span { padding: 10px 3px 9px; font-size: 12px; min-height: 70px; border-radius: 13px; }
+  .types { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .type span { padding: 10px 6px 9px; font-size: 12.5px; min-height: 66px; border-radius: 13px; }
   .type svg { width: 20px; height: 20px; }
 }
 

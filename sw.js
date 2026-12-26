@@ -1,12 +1,12 @@
-const APP_CACHE = 'nurse-room-v50';
+const APP_CACHE = 'nurse-room-v51';
 const MODEL_CACHE = 'nurse-models-v1';
 
 // Keep PRECACHE ultra-small (<1 MB) so updates install instantly without choking mobile 4G
 const PRECACHE = [
   './',
   './index.html',
-  './style.css?v=50',
-  './app.js?v=50',
+  './style.css?v=51',
+  './app.js?v=51',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',

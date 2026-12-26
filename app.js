@@ -49,7 +49,7 @@ function getQrLib() {
 }
 
 /* ---------- PWA service worker (bypass 10-min HTTP cache on sw.js; auto-apply new version cleanly once when idle) ---------- */
-const APP_VERSION = 'v50';
+const APP_VERSION = 'v51';
 if ('serviceWorker' in navigator) {
   let hadSwController = Boolean(navigator.serviceWorker.controller);
   navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -156,17 +156,27 @@ function feedback(ok = true) {
 }
 
 /* ---------- Defaults & persistent config ---------- */
+const WOUND_TYPES = ['ล้างแผล', 'แผลสด', 'ทำแผล'];
+const hasWoundType = (arr) => Array.isArray(arr) && arr.some((t) => WOUND_TYPES.includes(t));
+const WOUND_AUTO_SUPPLIES = [
+  'แอลกอฮอล์', 'ผ้าก๊อซ', 'น้ำเกลือ', 'สำลี', 'เบตาดีน', 'เทปติดแผล',
+];
+const LEGACY_SUPPLY_RENAME = {
+  'แอลกอฮอล์เช็ดแผล': 'แอลกอฮอล์',
+  'ผ้าก๊อซ / ผ้าพันแผล': 'ผ้าก๊อซ',
+  'น้ำเกลือล้างแผล': 'น้ำเกลือ',
+};
 const DEFAULT_SYMPTOMS = [
   'ปวดศีรษะ', 'ปวดท้อง', 'ปวดประจำเดือน', 'มีไข้', 'เวียนศีรษะ',
-  'หวัด / ไอ', 'ท้องเสีย', 'คลื่นไส้', 'แผลถลอก', 'บาดเจ็บจากกีฬา', 'ผื่นคัน',
+  'หวัด / ไอ', 'ท้องเสีย', 'คลื่นไส้', 'แผลสด', 'ล้างแผล', 'แผลถลอก', 'บาดเจ็บจากกีฬา', 'ผื่นคัน',
 ];
 const DEFAULT_MEDS = [
   'พาราเซตามอล 500 mg', 'ยาธาตุน้ำขาว', 'ผงเกลือแร่ ORS',
   'คลอเฟนิรามีน', 'บุสโคพาน', 'ยาแก้เมารถ', 'ยาหม่อง', 'ยาดม', 'เบตาดีน',
 ];
 const DEFAULT_SUPPLIES = [
-  'แมสก์ (หน้ากากอนามัย)', 'พลาสเตอร์ปิดแผล', 'ผ้าก๊อซ / ผ้าพันแผล',
-  'แอลกอฮอล์เช็ดแผล', 'น้ำเกลือล้างแผล', 'สำลี', 'แผ่นเจลลดไข้',
+  'แอลกอฮอล์', 'ผ้าก๊อซ', 'น้ำเกลือ', 'สำลี', 'เบตาดีน', 'เทปติดแผล',
+  'แมสก์ (หน้ากากอนามัย)', 'พลาสเตอร์ปิดแผล', 'แผ่นเจลลดไข้',
   'เจลประคบเย็น/ร้อน', 'ผ้าอนามัย',
 ];
 const DEFAULT_STUDENT_USER = 'นักเรียน';
@@ -221,6 +231,40 @@ if (cfg.url !== LOCKED_SYNC_URL) {
 if (!Array.isArray(cfg.symptoms) || !cfg.symptoms.length) cfg.symptoms = [...DEFAULT_SYMPTOMS];
 if (!Array.isArray(cfg.meds) || !cfg.meds.length) cfg.meds = [...DEFAULT_MEDS];
 if (!Array.isArray(cfg.supplies) || !cfg.supplies.length) cfg.supplies = [...DEFAULT_SUPPLIES];
+
+function ensureWoundCarePresets() {
+  let changed = false;
+  const nextSups = [];
+  const seenSup = new Set();
+  for (const raw of (Array.isArray(cfg.supplies) ? cfg.supplies : DEFAULT_SUPPLIES)) {
+    const mapped = LEGACY_SUPPLY_RENAME[raw] || raw;
+    if (mapped && !seenSup.has(mapped)) {
+      seenSup.add(mapped);
+      nextSups.push(mapped);
+      if (mapped !== raw) changed = true;
+    }
+  }
+  for (const req of WOUND_AUTO_SUPPLIES) {
+    if (!seenSup.has(req)) {
+      seenSup.add(req);
+      nextSups.push(req);
+      changed = true;
+    }
+  }
+  cfg.supplies = nextSups;
+
+  const symSet = new Set(Array.isArray(cfg.symptoms) ? cfg.symptoms : DEFAULT_SYMPTOMS);
+  for (const ws of ['แผลสด', 'ล้างแผล']) {
+    if (!symSet.has(ws)) {
+      cfg.symptoms.push(ws);
+      symSet.add(ws);
+      changed = true;
+    }
+  }
+  return changed;
+}
+if (ensureWoundCarePresets()) LS.set('nr_cfg', cfg);
+
 if (!cfg.beds || cfg.beds < 1) cfg.beds = 6;
 if (cfg.thr < 0.40 || cfg.thr > 0.60) cfg.thr = 0.50;
 if (!cfg.studentUser) cfg.studentUser = DEFAULT_STUDENT_USER;
@@ -4364,6 +4408,42 @@ document.addEventListener('keydown', (e) => {
 })();
 
 /* ---------- Form interactions & clinical alerts ---------- */
+function syncChipInput(inputEl, chipBoxEl, parts) {
+  if (!inputEl) return;
+  inputEl.value = parts.join(', ');
+  if (chipBoxEl) {
+    const activeSet = new Set(parts);
+    $$('button', chipBoxEl).forEach((b) => b.classList.toggle('on', activeSet.has(b.textContent.trim())));
+  }
+}
+
+function applyAutoWoundSupplies(inputEl, chipBoxEl, enable) {
+  if (!inputEl) return;
+  const cur = inputEl.value.split(',').map((x) => x.trim()).filter(Boolean);
+  let next;
+  if (enable) {
+    const set = new Set(cur);
+    next = [...cur];
+    for (const item of WOUND_AUTO_SUPPLIES) {
+      if (!set.has(item)) {
+        set.add(item);
+        next.push(item);
+      }
+    }
+  } else {
+    const woundSet = new Set(WOUND_AUTO_SUPPLIES);
+    next = cur.filter((x) => !woundSet.has(x));
+  }
+  syncChipInput(inputEl, chipBoxEl, next);
+}
+
+function deriveAutoExitStatus(referralStr) {
+  const ref = String(referralStr || '');
+  if (ref.includes('ส่งต่อโรงพยาบาล')) return 'ส่งต่อโรงพยาบาล';
+  if (ref.includes('ผู้ปกครองรับกลับบ้าน')) return 'ผู้ปกครองมารับกลับบ้าน';
+  return 'รับบริการแล้ว กลับเข้าห้องเรียน';
+}
+
 function resetForm() {
   $('#recForm').reset();
   $$('.chips button').forEach((b) => b.classList.remove('on'));
@@ -4376,15 +4456,37 @@ function resetForm() {
 function updateFormSections(ev) {
   if ($('#supplyChips') && !$('#supplyChips').children.length) renderDynamicChips();
   const types = $$('input[name="type"]:checked').map((i) => i.value);
-  $('#bedBox').classList.toggle('show', types.includes('นอนพัก'));
+  const resting = types.includes('นอนพัก');
+  const woundChecked = hasWoundType(types);
+
+  if (ev?.target?.name === 'type' && WOUND_TYPES.includes(ev.target.value)) {
+    if (ev.target.checked) {
+      applyAutoWoundSupplies($('#supplies'), $('#supplyChips'), true);
+    } else if (!woundChecked) {
+      const symParts = ($('#symptom')?.value || '').split(',').map((x) => x.trim());
+      if (!symParts.some((x) => x === 'ล้างแผล' || x === 'แผลสด')) {
+        applyAutoWoundSupplies($('#supplies'), $('#supplyChips'), false);
+      }
+    }
+  }
+
+  $('#bedBox').classList.toggle('show', resting);
   $('#medBox').classList.toggle('show', types.includes('รับยา'));
-  if ($('#supplyBox')) $('#supplyBox').classList.toggle('show', types.includes('เบิกเวชภัณฑ์') || types.includes('ทำแผล'));
+  if ($('#supplyBox')) $('#supplyBox').classList.toggle('show', types.includes('เบิกเวชภัณฑ์') || woundChecked);
   $('#vitalBox').classList.toggle('show', types.includes('วัดไข้/ความดัน'));
+
+  const saveBtn = $('#btnSave');
+  if (saveBtn) {
+    saveBtn.innerHTML = resting
+      ? '<svg class="ic"><use href="#i-save"/></svg>บันทึกเข้าห้องพยาบาล (นอนพัก)'
+      : '<svg class="ic"><use href="#i-check"/></svg>บันทึกรับบริการ (ออกห้องอัตโนมัติ)';
+  }
+
   if (ev?.target?.checked) {
     const val = ev.target.value;
     const targetBox = val === 'นอนพัก' ? $('#bedBox')
       : val === 'รับยา' ? $('#medBox')
-      : (val === 'เบิกเวชภัณฑ์' || val === 'ทำแผล') ? $('#supplyBox')
+      : (val === 'เบิกเวชภัณฑ์' || WOUND_TYPES.includes(val)) ? $('#supplyBox')
       : val === 'วัดไข้/ความดัน' ? $('#vitalBox')
       : null;
     if (targetBox) requestAnimationFrame(() => targetBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
@@ -4401,9 +4503,18 @@ $$('.chips[data-target]').forEach((box) => {
     const label = b.textContent.trim();
     const parts = input.value.split(',').map((x) => x.trim()).filter(Boolean);
     const idx = parts.indexOf(label);
-    if (idx >= 0) { parts.splice(idx, 1); b.classList.remove('on'); }
+    const turningOn = idx < 0;
+    if (!turningOn) { parts.splice(idx, 1); b.classList.remove('on'); }
     else { parts.push(label); b.classList.add('on'); }
     input.value = parts.join(', ');
+
+    // Auto-select wound-care topic + all 6 wound supplies when tapping ล้างแผล or แผลสด in อาการ/สาเหตุ
+    if (box.id === 'symptomChips' && (label === 'ล้างแผล' || label === 'แผลสด') && turningOn) {
+      const cb = $(`input[name="type"][value="${label}"]`);
+      if (cb && !cb.checked) cb.checked = true;
+      updateFormSections();
+      applyAutoWoundSupplies($('#supplies'), $('#supplyChips'), true);
+    }
   });
   input.addEventListener('input', () => {
     const parts = new Set(input.value.split(',').map((x) => x.trim()));
@@ -4484,7 +4595,7 @@ $('#btnLearnFace').addEventListener('click', () => {
   appendLiveFaceToStudent(locked, lastLiveFace, false);
 });
 
-/* ---------- Save check-in & check-out (mandatory check-out for all visit types) ---------- */
+/* ---------- Save check-in & auto-checkout for non-resting visits ---------- */
 $('#recForm').addEventListener('submit', (e) => {
   e.preventDefault();
   if (!locked) return;
@@ -4506,6 +4617,7 @@ $('#recForm').addEventListener('submit', (e) => {
   }
 
   const now = new Date();
+  const tNow = timeStr(now);
   const resting = types.includes('นอนพัก');
   const hasVital = types.includes('วัดไข้/ความดัน');
   const sys = $('#bpSys').value.trim();
@@ -4513,18 +4625,18 @@ $('#recForm').addEventListener('submit', (e) => {
   const bpStr = hasVital && (sys || dia) ? `${sys || '-'}/${dia || '-'}` : '';
   const tempStr = hasVital ? $('#temp').value.trim() : '';
   const bed = resting ? ($('input[name="bed"]:checked')?.value || '') : '';
+  const referralStr = $$('input[name="ref"]:checked').map((i) => i.value).join(', ');
 
-  const supplyVal = $('#supplies') ? $('#supplies').value.trim() : '';
-  const hasSupply = types.includes('เบิกเวชภัณฑ์') || types.includes('ทำแผล') || Boolean(supplyVal);
-  if (supplyVal && !types.includes('เบิกเวชภัณฑ์') && !types.includes('ทำแผล')) types.push('เบิกเวชภัณฑ์');
+  const showSupply = types.includes('เบิกเวชภัณฑ์') || hasWoundType(types);
+  const supplyVal = (showSupply && $('#supplies')) ? $('#supplies').value.trim() : '';
 
   const rec = {
     action: 'add',
     id: `${now.getTime().toString(36)}-${locked.code}`,
     date: dateStr(now),
-    timeIn: timeStr(now),
-    timeOut: '',
-    duration: '',
+    timeIn: tNow,
+    timeOut: resting ? '' : tNow,
+    duration: resting ? '' : 0,
     code: locked.code,
     name: locked.name,
     room: locked.room,
@@ -4533,24 +4645,26 @@ $('#recForm').addEventListener('submit', (e) => {
     type: types.join(', '),
     symptom: $('#symptom').value.trim(),
     medicine: types.includes('รับยา') ? $('#medicine').value.trim() : '',
-    supplies: hasSupply ? supplyVal : '',
+    supplies: supplyVal,
     temp: tempStr,
     bp: bpStr,
-    referral: $$('input[name="ref"]:checked').map((i) => i.value).join(', '),
-    exitStatus: '',
+    referral: referralStr,
+    exitStatus: resting ? '' : deriveAutoExitStatus(referralStr),
     note: $('#note').value.trim(),
     method: lockedInfo.method || 'ค้นหาชื่อ',
     confidence: lockedInfo.confidence ?? '',
     staff: isStudentMode() ? 'นักเรียน (สแกนด้วยตนเอง)' : (cfg.staff || ''),
   };
 
-  const o = getOpen();
-  o[rec.id] = {
-    id: rec.id, code: rec.code, name: rec.name, room: rec.room,
-    bed: rec.bed, type: rec.type, timeIn: rec.timeIn, date: rec.date,
-    startMs: now.getTime(), symptom: rec.symptom, medicine: rec.medicine, supplies: rec.supplies,
-  };
-  setOpen(o);
+  if (resting) {
+    const o = getOpen();
+    o[rec.id] = {
+      id: rec.id, code: rec.code, name: rec.name, room: rec.room,
+      bed: rec.bed, type: rec.type, timeIn: rec.timeIn, date: rec.date,
+      startMs: now.getTime(), symptom: rec.symptom, medicine: rec.medicine, supplies: rec.supplies,
+    };
+    setOpen(o);
+  }
 
   const recs = getRecords();
   const { action: _a, ...stored } = rec;
@@ -4564,12 +4678,17 @@ $('#recForm').addEventListener('submit', (e) => {
     photo: avatarUrlOf(stSnap),
     name: stSnap.name,
     meta: `${stSnap.room}${rec.bed ? ` · ${rec.bed}` : ''} · ${rec.type}`,
-    title: 'บันทึกเข้าห้องพยาบาลแล้ว',
-    badge: `ลำดับที่ ${seq || 1} ของวันนี้`,
-    mode: 'in',
+    title: resting ? 'บันทึกเข้าห้องพยาบาลแล้ว' : 'บันทึกรับบริการ · ออกห้องอัตโนมัติ',
+    badge: resting ? `ลำดับที่ ${seq || 1} ของวันนี้` : `ลำดับที่ ${seq || 1} ของวันนี้ · ออกห้องแล้ว`,
+    mode: resting ? 'in' : 'out',
   });
-  toast(`บันทึกเข้าห้องพยาบาล ${stSnap._short || stSnap.name} (ลำดับที่ ${seq || 1} ของวันนี้)`, 'ok');
-  clearStudent(8500);
+  toast(
+    resting
+      ? `บันทึกเข้าห้องพยาบาล ${stSnap._short || stSnap.name} (ลำดับที่ ${seq || 1} ของวันนี้)`
+      : `บันทึก ${stSnap._short || stSnap.name} (ลำดับที่ ${seq || 1}) · ออกห้องพยาบาลอัตโนมัติแล้ว`,
+    'ok',
+  );
+  clearStudent(resting ? 8500 : 3500);
   renderRest();
   renderHistory();
 });
@@ -4758,7 +4877,7 @@ function getFilteredRecords() {
     if (histFilter === 'resting' && !isActive) return false;
     if (histFilter === 'done' && isActive) return false;
     if (histFilter === 'med' && !r.type.includes('รับยา') && !r.medicine) return false;
-    if (histFilter === 'supply' && !r.type.includes('เวชภัณฑ์') && !r.supplies) return false;
+    if (histFilter === 'supply' && !r.type.includes('เวชภัณฑ์') && !WOUND_TYPES.some((w) => r.type.includes(w)) && !r.supplies) return false;
     if (histFilter === 'ref' && !r.referral) return false;
 
     if (q) {
@@ -4905,7 +5024,7 @@ function renderHistory() {
   const list = getFilteredRecords();
   const activeNow = Object.keys(getOpen()).length;
   const medsCount = list.filter((r) => r.type.includes('รับยา') || r.medicine).length;
-  const durs = list.filter((r) => r.timeOut && r.duration !== '' && r.duration != null).map((r) => Number(r.duration));
+  const durs = list.filter((r) => r.timeOut && r.duration !== '' && r.duration != null && (Number(r.duration) > 0 || String(r.type || '').includes('นอนพัก'))).map((r) => Number(r.duration));
   const avgDur = durs.length ? Math.round(durs.reduce((a, b) => a + b, 0) / durs.length) : 0;
 
   const statsEl = $('#stats');
@@ -4953,14 +5072,21 @@ function renderHistory() {
         ? `<span class="tag warn">${esc(r.referral.split(',')[0])}</span>`
         : '<span class="tag ok">ออกแล้ว</span>';
 
+    const isInstantExit = !isActive && r.timeOut === r.timeIn && Number(r.duration || 0) === 0 && !String(r.type || '').includes('นอนพัก');
     const timeLine = isActive
       ? `เข้า ${esc(r.timeIn)} น. · ยังไม่ออก`
-      : r.timeOut
-        ? `เข้า ${esc(r.timeIn)} น. → ออก ${esc(r.timeOut)} น. (${fmtDur(r.duration || 0)})`
-        : `เวลา ${esc(r.timeIn)} น.`;
+      : isInstantExit
+        ? `เวลา ${esc(r.timeIn)} น. · ออกห้องอัตโนมัติ`
+        : r.timeOut
+          ? `เข้า ${esc(r.timeIn)} น. → ออก ${esc(r.timeOut)} น. (${fmtDur(r.duration || 0)})`
+          : `เวลา ${esc(r.timeIn)} น.`;
 
     const details = [r.type];
-    if (r.symptom) details.push(r.symptom);
+    if (r.symptom) {
+      const typeSet = new Set(String(r.type || '').split(',').map((x) => x.trim()).filter(Boolean));
+      const extraSym = String(r.symptom).split(',').map((x) => x.trim()).filter((x) => x && !typeSet.has(x)).join(', ');
+      if (extraSym) details.push(extraSym);
+    }
     if (r.medicine) details.push(`ยา: ${r.medicine}`);
     if (r.supplies) details.push(`เวชภัณฑ์: ${r.supplies}`);
     if (r.temp) details.push(`${r.temp} °C`);
@@ -5081,7 +5207,8 @@ function openDetailModal(id, editMode = false) {
             <label class="type"><input type="checkbox" name="erType" value="นอนพัก" ${curTypes.has('นอนพัก') ? 'checked' : ''}><span><svg><use href="#i-bed"/></svg>นอนพัก</span></label>
             <label class="type"><input type="checkbox" name="erType" value="รับยา" ${curTypes.has('รับยา') ? 'checked' : ''}><span><svg><use href="#i-pill"/></svg>รับยา</span></label>
             <label class="type"><input type="checkbox" name="erType" value="เบิกเวชภัณฑ์" ${curTypes.has('เบิกเวชภัณฑ์') ? 'checked' : ''}><span><svg><use href="#i-kit"/></svg>เวชภัณฑ์</span></label>
-            <label class="type"><input type="checkbox" name="erType" value="ทำแผล" ${curTypes.has('ทำแผล') ? 'checked' : ''}><span><svg><use href="#i-bandage"/></svg>ทำแผล</span></label>
+            <label class="type"><input type="checkbox" name="erType" value="ล้างแผล" ${(curTypes.has('ล้างแผล') || curTypes.has('ทำแผล')) ? 'checked' : ''}><span><svg><use href="#i-drop"/></svg>ล้างแผล</span></label>
+            <label class="type"><input type="checkbox" name="erType" value="แผลสด" ${curTypes.has('แผลสด') ? 'checked' : ''}><span><svg><use href="#i-bandage"/></svg>แผลสด</span></label>
             <label class="type"><input type="checkbox" name="erType" value="วัดไข้/ความดัน" ${curTypes.has('วัดไข้/ความดัน') ? 'checked' : ''}><span><svg><use href="#i-thermo"/></svg>วัดไข้ · BP</span></label>
           </div>
         </fieldset>
@@ -5097,7 +5224,7 @@ function openDetailModal(id, editMode = false) {
           <input id="erMed" class="input" value="${esc(rec.medicine || '')}" placeholder="ชื่อยา และจำนวน เช่น 1 เม็ด">
         </fieldset>
 
-        <fieldset id="erSupplyBox" class="reveal ${curTypes.has('เบิกเวชภัณฑ์') || curTypes.has('ทำแผล') || rec.supplies ? 'show' : ''}">
+        <fieldset id="erSupplyBox" class="reveal ${curTypes.has('เบิกเวชภัณฑ์') || WOUND_TYPES.some((w) => curTypes.has(w)) || rec.supplies ? 'show' : ''}">
           <legend>เวชภัณฑ์ที่ได้รับ (แมสก์ / พลาสเตอร์ / อื่นๆ)</legend>
           <div class="chips" id="erSupplyChips">${cfg.supplies.map((x) => `<button type="button" class="${curSups.has(x) ? 'on' : ''}">${esc(x)}</button>`).join('')}</div>
           <input id="erSupplies" class="input" value="${esc(rec.supplies || '')}" placeholder="ชื่อเวชภัณฑ์ และจำนวน เช่น แมสก์ 1 ชิ้น">
@@ -5142,31 +5269,49 @@ function openDetailModal(id, editMode = false) {
 
         <div class="dlg-foot">
           <button type="button" class="btn" id="btnCancelEditRec">ยกเลิก</button>
-          <button type="submit" class="btn primary"><svg class="ic"><use href="#i-save"/></svg>บันทึกอาการและการดูแล</button>
+          <button type="submit" class="btn primary" id="btnSaveEditRec"><svg class="ic"><use href="#i-save"/></svg>บันทึกอาการและการดูแล</button>
         </div>
       </form>`;
 
     const syncErSections = (ev) => {
       const ts = $$('input[name="erType"]:checked', body).map((i) => i.value);
+      const erWound = hasWoundType(ts);
+      if (ev?.target?.name === 'erType' && WOUND_TYPES.includes(ev.target.value)) {
+        if (ev.target.checked) {
+          applyAutoWoundSupplies($('#erSupplies'), $('#erSupplyChips'), true);
+        } else if (!erWound) {
+          const symParts = ($('#erSymptom')?.value || '').split(',').map((x) => x.trim());
+          if (!symParts.some((x) => x === 'ล้างแผล' || x === 'แผลสด')) {
+            applyAutoWoundSupplies($('#erSupplies'), $('#erSupplyChips'), false);
+          }
+        }
+      }
       $('#erBedBox').classList.toggle('show', ts.includes('นอนพัก'));
       $('#erMedBox').classList.toggle('show', ts.includes('รับยา') || Boolean($('#erMed').value.trim()));
-      $('#erSupplyBox').classList.toggle('show', ts.includes('เบิกเวชภัณฑ์') || ts.includes('ทำแผล') || Boolean($('#erSupplies').value.trim()));
+      $('#erSupplyBox').classList.toggle('show', ts.includes('เบิกเวชภัณฑ์') || erWound || Boolean($('#erSupplies').value.trim()));
       $('#erVitalBox').classList.toggle('show', ts.includes('วัดไข้/ความดัน') || Boolean($('#erTemp').value.trim() || $('#erBpSys').value.trim()));
       if (ts.includes('นอนพัก') && !$('input[name="erBed"]:checked', body)) {
         const firstFree = $('label.bed-opt:not(.occupied) input[name="erBed"]', body);
         if (firstFree) firstFree.checked = true;
       }
+      if (isActive && $('#btnSaveEditRec')) {
+        const willAutoExit = ts.length > 0 && !ts.includes('นอนพัก');
+        $('#btnSaveEditRec').innerHTML = willAutoExit
+          ? '<svg class="ic"><use href="#i-check"/></svg>บันทึกและออกห้องอัตโนมัติ'
+          : '<svg class="ic"><use href="#i-save"/></svg>บันทึกอาการและการดูแล';
+      }
       if (ev?.target?.checked) {
         const val = ev.target.value;
         const tBox = val === 'นอนพัก' ? $('#erBedBox')
           : val === 'รับยา' ? $('#erMedBox')
-          : (val === 'เบิกเวชภัณฑ์' || val === 'ทำแผล') ? $('#erSupplyBox')
+          : (val === 'เบิกเวชภัณฑ์' || WOUND_TYPES.includes(val)) ? $('#erSupplyBox')
           : val === 'วัดไข้/ความดัน' ? $('#erVitalBox')
           : null;
         if (tBox) requestAnimationFrame(() => tBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
       }
     };
     $$('input[name="erType"]', body).forEach((i) => i.addEventListener('change', syncErSections));
+    syncErSections();
 
     const wireChips = (chipBoxId, inputId) => {
       const cBox = $(chipBoxId);
@@ -5177,9 +5322,16 @@ function openDetailModal(id, editMode = false) {
         const lbl = b.textContent.trim();
         const parts = inp.value.split(',').map((x) => x.trim()).filter(Boolean);
         const idx = parts.indexOf(lbl);
-        if (idx >= 0) { parts.splice(idx, 1); b.classList.remove('on'); }
+        const turningOn = idx < 0;
+        if (!turningOn) { parts.splice(idx, 1); b.classList.remove('on'); }
         else { parts.push(lbl); b.classList.add('on'); }
         inp.value = parts.join(', ');
+        if (chipBoxId === '#erSymChips' && (lbl === 'ล้างแผล' || lbl === 'แผลสด') && turningOn) {
+          const cb = $(`input[name="erType"][value="${lbl}"]`, body);
+          if (cb && !cb.checked) cb.checked = true;
+          applyAutoWoundSupplies($('#erSupplies'), $('#erSupplyChips'), true);
+          syncErSections();
+        }
       });
     };
     wireChips('#erSymChips', '#erSymptom');
@@ -5195,15 +5347,17 @@ function openDetailModal(id, editMode = false) {
       const selTypes = $$('input[name="erType"]:checked', body).map((i) => i.value);
       const medVal = $('#erMed').value.trim();
       if (medVal && !selTypes.includes('รับยา')) selTypes.push('รับยา');
-      const supVal = $('#erSupplies').value.trim();
-      if (supVal && !selTypes.includes('เบิกเวชภัณฑ์') && !selTypes.includes('ทำแผล')) selTypes.push('เบิกเวชภัณฑ์');
+      const showErSupply = selTypes.includes('เบิกเวชภัณฑ์') || hasWoundType(selTypes) || $('#erSupplyBox').classList.contains('show');
+      const supVal = showErSupply ? $('#erSupplies').value.trim() : '';
+      if (supVal && !selTypes.includes('เบิกเวชภัณฑ์') && !hasWoundType(selTypes)) selTypes.push('เบิกเวชภัณฑ์');
       const tempVal = $('#erTemp').value.trim();
       const sysVal = $('#erBpSys').value.trim();
       const diaVal = $('#erBpDia').value.trim();
       if ((tempVal || sysVal || diaVal) && !selTypes.includes('วัดไข้/ความดัน')) selTypes.push('วัดไข้/ความดัน');
 
+      const isRestingNow = selTypes.includes('นอนพัก');
       target.type = selTypes.length ? selTypes.join(', ') : (target.type || 'รอลงอาการ');
-      target.bed = selTypes.includes('นอนพัก') ? ($('input[name="erBed"]:checked', body)?.value || '') : '';
+      target.bed = isRestingNow ? ($('input[name="erBed"]:checked', body)?.value || '') : '';
       target.symptom = $('#erSymptom').value.trim();
       target.medicine = medVal;
       target.supplies = supVal;
@@ -5215,9 +5369,20 @@ function openDetailModal(id, editMode = false) {
       if (cfg.staff && (!target.staff || target.staff.includes('สแกนด้วยตนเอง'))) {
         target.staff = cfg.staff;
       }
-      saveRecords(recs);
+
       const o = getOpen();
-      if (o[id]) {
+      const autoCheckoutNow = isActive && selTypes.length > 0 && !isRestingNow;
+      if (autoCheckoutNow) {
+        const now = new Date();
+        target.timeOut = timeStr(now);
+        target.duration = o[id]?.startMs ? mins(o[id].startMs, now.getTime()) : 0;
+        target.bed = '';
+        target.exitStatus = target.exitStatus || deriveAutoExitStatus(target.referral);
+        if (o[id]) {
+          delete o[id];
+          setOpen(o);
+        }
+      } else if (o[id]) {
         o[id].type = target.type;
         o[id].bed = target.bed;
         o[id].symptom = target.symptom;
@@ -5225,12 +5390,20 @@ function openDetailModal(id, editMode = false) {
         o[id].supplies = target.supplies;
         setOpen(o);
       }
+
+      saveRecords(recs);
       enqueue({ action: 'update', ...target });
-      toast('บันทึกอาการและข้อมูลการดูแลเรียบร้อย', 'ok');
       renderRest();
       renderHistory();
-      if (locked && locked.code === target.code) selectStudent(locked, lockedInfo);
-      openDetailModal(id, false);
+      if (autoCheckoutNow) {
+        toast('บันทึกการดูแลและออกจากห้องพยาบาลอัตโนมัติแล้ว', 'ok');
+        if (locked && locked.code === target.code) clearStudent(3500);
+        detailDlg.close();
+      } else {
+        toast('บันทึกอาการและข้อมูลการดูแลเรียบร้อย', 'ok');
+        if (locked && locked.code === target.code) selectStudent(locked, lockedInfo);
+        openDetailModal(id, false);
+      }
     });
     if (!detailDlg.open) detailDlg.showModal();
     return;
@@ -5710,6 +5883,7 @@ async function pullFromSheets(silent = false) {
         if (Array.isArray(st.symptoms) && st.symptoms.length) cfg.symptoms = st.symptoms;
         if (Array.isArray(st.meds) && st.meds.length) cfg.meds = st.meds;
         if (Array.isArray(st.supplies) && st.supplies.length) cfg.supplies = st.supplies;
+        ensureWoundCarePresets();
         if (st.studentUser) cfg.studentUser = st.studentUser;
         if (st.studentPass) cfg.studentPass = st.studentPass;
         cfg.settingsUpdatedAt = remoteTs;
