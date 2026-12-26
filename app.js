@@ -49,7 +49,7 @@ function getQrLib() {
 }
 
 /* ---------- PWA service worker (bypass 10-min HTTP cache on sw.js; auto-apply new version cleanly once when idle) ---------- */
-const APP_VERSION = 'v49';
+const APP_VERSION = 'v50';
 if ('serviceWorker' in navigator) {
   let hadSwController = Boolean(navigator.serviceWorker.controller);
   navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -75,6 +75,9 @@ const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const TZ = 'Asia/Bangkok';
 const AVATAR_FALLBACK = 'data:image/svg+xml,' + encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><rect width="120" height="120" fill="#dbe7e5"/><circle cx="60" cy="46" r="22" fill="#8fb0aa"/><path d="M22 108c4-22 20-34 38-34s34 12 38 34" fill="#8fb0aa"/></svg>',
+);
+const AVATAR_LOADING_SVG = 'data:image/svg+xml,' + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><rect width="120" height="120" rx="24" fill="#e6fbf6"/><circle cx="60" cy="64" r="34" fill="#ffffff" stroke="#5eead4" stroke-width="3"/><path d="M38 40l5-13c6-3 28-3 34 0l5 13z" fill="#ffffff" stroke="#2dd4bf" stroke-width="2.6" stroke-linejoin="round"/><path d="M58 29h4v3h3v4h-3v3h-4v-3h-3v-4h3z" fill="#fb7185"/><ellipse cx="42" cy="70" rx="5" ry="3" fill="#fda4af" opacity=".8"/><ellipse cx="78" cy="70" rx="5" ry="3" fill="#fda4af" opacity=".8"/><circle cx="48" cy="63" r="3.8" fill="#0f3d39"/><circle cx="46.8" cy="61.7" r="1.3" fill="#fff"/><circle cx="72" cy="63" r="3.8" fill="#0f3d39"/><circle cx="70.8" cy="61.7" r="1.3" fill="#fff"/><path d="M55 68c1.5 3.4 8.5 3.4 10 0" fill="none" stroke="#0f3d39" stroke-width="2.4" stroke-linecap="round"/></svg>',
 );
 
 const LS = {
@@ -427,6 +430,7 @@ function decodeVec512(v, normalize = true) {
     }
     return out;
   }
+  if (v instanceof Float32Array && v.length === DIM && v._normed) return v;
   if ((Array.isArray(v) || v instanceof Float32Array) && v.length === DIM) {
     const out = Float32Array.from(v);
     if (normalize) {
@@ -562,6 +566,34 @@ function serializeVecsQ16(list) {
 let avatarRawBuf = null;
 let avatarSlices = null; // Int32Array [off0, len0, off1, len1, ...]
 let avatarObjectUrls = [];
+const TH_COLLATOR = new Intl.Collator('th', { numeric: true });
+
+function getBaseAvatarBlobUrl(baseIdx) {
+  if (!avatarRawBuf || !avatarSlices || baseIdx == null || baseIdx < 0) return '';
+  const baseSt = baseStudents[baseIdx];
+  if (baseSt?.photo) return baseSt.photo;
+  const off = avatarSlices[baseIdx * 2];
+  const len = avatarSlices[baseIdx * 2 + 1];
+  if (!len) return '';
+  const url = URL.createObjectURL(new Blob([new Uint8Array(avatarRawBuf, off, len)], { type: 'image/jpeg' }));
+  avatarObjectUrls.push(url);
+  if (baseSt) baseSt.photo = url;
+  return url;
+}
+
+function avatarUrlOf(s) {
+  if (!s) return avatarsReady ? AVATAR_FALLBACK : AVATAR_LOADING_SVG;
+  if (s.photo) return s.photo;
+  if (avatarsReady && s._baseIdx != null) {
+    const url = getBaseAvatarBlobUrl(s._baseIdx);
+    if (url) {
+      s.photo = url;
+      return url;
+    }
+  }
+  if (!avatarsReady && (s._nf || s._baseIdx != null)) return AVATAR_LOADING_SVG;
+  return AVATAR_FALLBACK;
+}
 
 function getBaseAvatarDataUrl(baseIdx) {
   if (!avatarRawBuf || !avatarSlices || baseIdx == null || baseIdx < 0) return '';
@@ -609,23 +641,90 @@ function staffTypeBadge(room) {
   return '<span class="tag info">ครู</span>';
 }
 
+const NAME_PREFIXES = [
+  'ว่าที่ร้อยตรีหญิง', 'ว่าที่ร้อยตรี', 'ว่าที่ ร.ต.หญิง', 'ว่าที่ ร.ต.',
+  'รอง ผอ.', 'นางสาว', 'เด็กชาย', 'เด็กหญิง', 'Miss.', 'Miss', 'Ms.', 'Mr.', 'นาย', 'นาง', 'ครู', 'ผอ.',
+];
+const TH_COMBINING_RE = /^[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E\u0300-\u036F]$/;
+
+function splitVisualCols(str) {
+  const cols = [];
+  for (const ch of String(str || '')) {
+    if (/\s/.test(ch)) continue;
+    if (TH_COMBINING_RE.test(ch) && cols.length > 0) cols[cols.length - 1] += ch;
+    else cols.push(ch);
+  }
+  return cols;
+}
+
+function maskSurnamePart(last) {
+  const trimmed = String(last || '').trim();
+  if (!trimmed || /xxx$/i.test(trimmed)) return trimmed;
+  if (/^ณ\s+\S+/.test(trimmed)) return `ณ ${maskSurnamePart(trimmed.replace(/^ณ\s+/, ''))}`;
+  const cols = splitVisualCols(trimmed);
+  if (!cols.length) return trimmed;
+  if (cols.length <= 2) return `${cols[0]}xxx`;
+  return `${cols.slice(0, 2).join('')}xxx`;
+}
+
+function censorName(fullName, stripPrefix = false) {
+  const txt = String(fullName || '').trim();
+  if (!txt) return '';
+  let prefix = '';
+  let rest = txt;
+  let hadSpace = false;
+  for (const p of NAME_PREFIXES) {
+    if (txt.startsWith(p)) {
+      prefix = p;
+      const rawRest = txt.slice(p.length);
+      hadSpace = /^\s+/.test(rawRest);
+      rest = rawRest.trim();
+      break;
+    }
+  }
+  const parts = rest.split(/\s+/).filter(Boolean);
+  if (parts.length <= 1) return stripPrefix ? (rest || txt) : txt;
+  const isLatin = /^[A-Za-z]/.test(prefix || parts[0]);
+  const first = (isLatin && parts.length >= 3) ? parts.slice(0, -1).join(' ') : parts[0];
+  const last = (isLatin && parts.length >= 3) ? parts[parts.length - 1] : parts.slice(1).join(' ');
+  const maskedBody = `${first} ${maskSurnamePart(last)}`;
+  if (stripPrefix || !prefix) return maskedBody;
+  const joiner = (hadSpace || /^[A-Za-z]/.test(prefix)) ? ' ' : '';
+  return `${prefix}${joiner}${maskedBody}`;
+}
+
+function censorShortName(fullName) {
+  return censorName(fullName, true);
+}
+
+function censorAdvisor(adv, room) {
+  const txt = String(adv || '').trim();
+  if (!txt || isStaffRoom(room)) return txt;
+  return txt.split(/\s+และ\s*/).map((part) => censorName(part)).join(' และ');
+}
+
+let lastAdminFilterSig = '';
+let adminStudentsDirty = true;
+
 function rebuildStudentIndex(cachedCohort = null) {
   const custom = getCustomStudents();
   const merged = new Map();
 
   for (const s of baseStudents) {
-    const room = normalizeRoom(s.room);
-    merged.set(String(s.code), {
+    const room = s._normRoom || (s._normRoom = normalizeRoom(s.room));
+    if (!s._masked) s._masked = censorName(s.name);
+    if (!s._short) s._short = censorShortName(s.name);
+    if (!s._q) s._q = `${s.code} ${s.name} ${room} ${room.replace(/^ม\./, '')} ${s.advisor || ''}`.toLowerCase();
+    merged.set(s.code, {
       ...s,
-      code: String(s.code),
       room,
       advisor: s.advisor || '',
       allergy: s.allergy || '',
       chronic: s.chronic || '',
       phone: s.phone || '',
-      d: filterValid512(s.d),
-      w: filterValid512(s.w),
-      u: filterValid512(s.u),
+      d: s.d,
+      w: s.w,
+      u: s.u,
       g: Array.isArray(s.g) ? s.g : null,
       custom: false,
     });
@@ -643,40 +742,55 @@ function rebuildStudentIndex(cachedCohort = null) {
     const ovName = String(ov.name || '').trim();
     const useBaseName = Boolean(prev.name && (!ovName || /^นักเรียน\s+ม\./.test(ovName)));
     const cleanOvPhoto = (ov.photo && !String(ov.photo).startsWith('blob:')) ? ov.photo : '';
+    const finalName = useBaseName ? prev.name : (ovName || prev.name || '');
+    const finalRoom = normalizeRoom(ov.room || prev.room);
+    const finalAdvisor = ov.advisor || prev.advisor || '';
+    const finalCode = String(ov.code || code);
     merged.set(code, {
       ...prev,
       ...ov,
-      code: String(ov.code || code),
-      name: useBaseName ? prev.name : (ovName || prev.name || ''),
-      room: normalizeRoom(ov.room || prev.room),
-      advisor: ov.advisor || prev.advisor || '',
+      code: finalCode,
+      name: finalName,
+      room: finalRoom,
+      advisor: finalAdvisor,
       allergy: ov.allergy ?? prev.allergy ?? '',
       chronic: ov.chronic ?? prev.chronic ?? '',
       phone: ov.phone ?? prev.phone ?? '',
       photo: cleanOvPhoto || prev.photo || '',
-      // Keep base ArcFace 512-d vectors if an older custom override only had legacy 128-d vectors
       d: ovD.length ? ovD : (prev.d || []),
       w: ovW.length ? ovW : (prev.w || []),
       u: ovU.length ? ovU : (prev.u || []),
       g: ov.g !== undefined ? ov.g : (prev.g || null),
+      _masked: censorName(finalName),
+      _short: censorShortName(finalName),
+      _q: `${finalCode} ${finalName} ${finalRoom} ${finalRoom.replace(/^ม\./, '')} ${finalAdvisor}`.toLowerCase(),
       custom: true,
       base: Boolean(prev.code),
     });
   }
 
-  students = [...merged.values()].sort((a, b) => {
-    const sa = isStaffRoom(a.room) ? 1 : 0;
-    const sb = isStaffRoom(b.room) ? 1 : 0;
+  // Pre-rank unique rooms (~70 rooms) once so 2,432-element sort uses pure integer math (<1.5ms vs 130ms!)
+  const allVals = [...merged.values()];
+  const uniqRooms = [...new Set(allVals.map((s) => s.room))];
+  uniqRooms.sort((ra, rb) => {
+    const sa = isStaffRoom(ra) ? 1 : 0;
+    const sb = isStaffRoom(rb) ? 1 : 0;
     if (sa !== sb) return sa - sb;
     if (sa === 1) {
-      const ia = STAFF_ROOM_ORDER.indexOf(a.room);
-      const ib = STAFF_ROOM_ORDER.indexOf(b.room);
+      const ia = STAFF_ROOM_ORDER.indexOf(ra);
+      const ib = STAFF_ROOM_ORDER.indexOf(rb);
       if (ia !== ib && (ia !== -1 || ib !== -1)) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
     }
-    const rc = a.room.localeCompare(b.room, 'th', { numeric: true });
-    if (rc !== 0) return rc;
-    return (Number(a.no) || 999) - (Number(b.no) || 999) || a.code.localeCompare(b.code, 'th', { numeric: true });
+    return TH_COLLATOR.compare(ra, rb);
   });
+  const roomRank = new Map();
+  for (let i = 0; i < uniqRooms.length; i++) roomRank.set(uniqRooms[i], i);
+
+  students = allVals.sort((a, b) => (
+    (roomRank.get(a.room) - roomRank.get(b.room))
+    || ((Number(a.no) || 999) - (Number(b.no) || 999))
+    || (a._baseIdx != null && b._baseIdx != null ? a._baseIdx - b._baseIdx : TH_COLLATOR.compare(a.code, b.code))
+  ));
 
   byCode = new Map();
   let totalVecs = 0;
@@ -684,12 +798,25 @@ function rebuildStudentIndex(cachedCohort = null) {
   let totalUpper = 0;
   for (let i = 0; i < students.length; i++) {
     const s = students[i];
-    s._short = String(s.name || '').replace(/^(นาย|นางสาว|นาง|เด็กชาย|เด็กหญิง)/, '').trim();
-    s._q = `${s.code} ${s.name} ${s.room} ${s.room.replace(/^ม\./, '')} ${s.advisor}`.toLowerCase();
     byCode.set(s.code, s);
     totalVecs += s.d.length;
     totalWide += s.w.length;
     totalUpper += s.u.length;
+  }
+  adminStudentsDirty = true;
+
+  // Skip allocating 15 MB of zeroed TypedArrays on Stage 1 & Stage 2 before vectors arrive!
+  if (totalVecs === 0) {
+    refRawData = new Float32Array(0);
+    refCenteredData = new Float32Array(0);
+    refStudentIdx = new Int32Array(0);
+    wideRawData = new Float32Array(0);
+    wideCenteredData = new Float32Array(0);
+    wideRefStudentIdx = new Int32Array(0);
+    upperRawData = new Float32Array(0);
+    upperCenteredData = new Float32Array(0);
+    upperRefStudentIdx = new Int32Array(0);
+    return;
   }
 
   const N = students.length;
@@ -1148,6 +1275,56 @@ let loginInFlight = false;
 const pbkdfKeyCache = new Map();
 const isStudentMode = () => currentSession?.role === 'student';
 
+const nextPaint = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+let cuteHideTimer = null;
+
+function setStepState(id, num, state) {
+  const el = $(id);
+  if (!el) return;
+  el.classList.toggle('active', state === 'active');
+  el.classList.toggle('done', state === 'done');
+  const badge = $('i', el);
+  if (badge) {
+    badge.innerHTML = state === 'done'
+      ? '<svg class="ic" style="width:11px;height:11px;stroke-width:3"><use href="#i-check"/></svg>'
+      : String(num);
+  }
+}
+
+function updateCuteLoader({ stage = 1, pct = 0, title = '', sub = '', celebrate = false, hide = false } = {}) {
+  const adminCard = $('#cuteDbLoader');
+  const scanCard = $('#scanDbLoader');
+  if (hide) {
+    clearTimeout(cuteHideTimer);
+    adminCard?.classList.add('hidden');
+    scanCard?.classList.add('hidden');
+    return;
+  }
+  const clamped = Math.max(4, Math.min(100, Math.round(pct)));
+  const scale = (clamped / 100).toFixed(3);
+  const pctTxt = `${Math.max(0, Math.min(100, Math.round(pct)))}%`;
+
+  if (adminCard) {
+    adminCard.classList.remove('hidden');
+    adminCard.classList.toggle('celebrate', celebrate);
+    if (title && $('#cuteLoadTitle')) $('#cuteLoadTitle').textContent = title;
+    if (sub && $('#cuteLoadSub')) $('#cuteLoadSub').textContent = sub;
+    if ($('#cuteLoadPct')) $('#cuteLoadPct').textContent = pctTxt;
+    if ($('#cuteLoadFill')) $('#cuteLoadFill').style.transform = `scaleX(${scale})`;
+    setStepState('#clStep1', 1, stage > 1 || celebrate ? 'done' : 'active');
+    setStepState('#clStep2', 2, stage > 2 || celebrate ? 'done' : (stage === 2 ? 'active' : 'wait'));
+    setStepState('#clStep3', 3, celebrate ? 'done' : (stage === 3 ? 'active' : 'wait'));
+  }
+  if (scanCard) {
+    scanCard.classList.remove('hidden');
+    scanCard.classList.toggle('celebrate', celebrate);
+    if (title && $('#scanLoadTitle')) $('#scanLoadTitle').textContent = title;
+    if (sub && $('#scanLoadSub')) $('#scanLoadSub').textContent = sub;
+    if ($('#scanLoadPct')) $('#scanLoadPct').textContent = pctTxt;
+    if ($('#scanLoadFill')) $('#scanLoadFill').style.transform = `scaleX(${scale})`;
+  }
+}
+
 function updateDbLoadStatus(text) {
   dbLoadStatus = text;
   const el = $('#adminStudentSummary');
@@ -1230,9 +1407,18 @@ async function decryptEnvelopeToBuffer(buf, passphrase) {
   return { header, plainBuf };
 }
 
+function isAdminVisible() {
+  if ($('#app')?.classList.contains('hidden')) return false;
+  return isMobileLayout() ? activeTab === 'admin' : deskMode === 'admin';
+}
+
 function refreshVisibleLists() {
   if (!$('#app')?.classList.contains('hidden')) {
-    try { renderAdminStudents(); } catch {}
+    if (isAdminVisible()) {
+      try { renderAdminStudents(); } catch {}
+    } else {
+      adminStudentsDirty = true;
+    }
     try { renderRest(); } catch {}
     try { renderHistory(); } catch {}
     try {
@@ -1240,7 +1426,7 @@ function refreshVisibleLists() {
         const fresh = byCode.get(locked.code);
         if (fresh) {
           locked = fresh;
-          if ($('#stPhoto')) $('#stPhoto').src = fresh.photo || AVATAR_FALLBACK;
+          if ($('#stPhoto')) $('#stPhoto').src = avatarUrlOf(fresh);
         }
       }
       if (!$('#searchResults')?.classList.contains('hidden') && $('#search')?.value.trim()) {
@@ -1289,12 +1475,8 @@ function applyAvatarsBuffer(plainBuf) {
     off += 2;
     avatarSlices[i * 2] = off;
     avatarSlices[i * 2 + 1] = len;
-    if (len > 0) {
-      const url = URL.createObjectURL(new Blob([new Uint8Array(plainBuf, off, len)], { type: 'image/jpeg' }));
-      avatarObjectUrls.push(url);
-      baseStudents[i].photo = url;
-      off += len;
-    }
+    baseStudents[i].photo = '';
+    off += len;
   }
   avatarsReady = true;
   rebuildStudentIndex();
@@ -1333,6 +1515,7 @@ function applyVectorsBuffer(plainBuf, cachedCohort = null, notify = false) {
       }
       norm = Math.sqrt(norm) || 1;
       for (let j = 0; j < DIM; j++) f[j] /= norm;
+      f._normed = true;
       list[k] = f;
     }
     return list;
@@ -1362,13 +1545,21 @@ function applyVectorsBuffer(plainBuf, cachedCohort = null, notify = false) {
   return true;
 }
 
-async function fetchStageWithRetry(url, label, retries = 3) {
+async function fetchStageWithRetry(url, label, stage, basePct, spanPct, subHint, retries = 3) {
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       return await fetchArrayBufferWithProgress(url, (pct, loaded, total) => {
         const mb = (loaded / 1048576).toFixed(1);
         const totMb = (total / 1048576).toFixed(1);
-        updateDbLoadStatus(`${label} ${pct}% (${mb}/${totMb} MB)`);
+        const overall = basePct + (pct / 100) * spanPct;
+        const msg = `${label} ${pct}% (${mb}/${totMb} MB)`;
+        updateDbLoadStatus(msg);
+        updateCuteLoader({
+          stage,
+          pct: overall,
+          title: label,
+          sub: `${subHint} · ${mb} / ${totMb} MB`,
+        });
       });
     } catch (err) {
       if (attempt === retries) throw err;
@@ -1390,6 +1581,8 @@ async function loadFastDb() {
     dbReady ? null : fastIdbGet(COHORT_IDB_KEY),
   ]);
 
+  let hadNetworkDownload = false;
+
   // Stage 1: Roster (~220 KB -> <1s even on slow mobile!)
   let buildId = currentDbSig;
   if (!rosterReady) {
@@ -1397,8 +1590,20 @@ async function loadFastDb() {
       buildId = cachedRoster.buildId || cachedRoster.data.buildId || '';
       applyRosterData(cachedRoster.data);
     } else {
-      updateDbLoadStatus('กำลังโหลดรายชื่อนักเรียนและบุคลากร (0.2 MB)…');
-      const rBuf = await fetchStageWithRetry(DB_ROSTER_URL, 'กำลังโหลดรายชื่อ…');
+      hadNetworkDownload = true;
+      updateDbLoadStatus('น้องพยาบาลกำลังเปิดสมุดรายชื่อ…');
+      updateCuteLoader({
+        stage: 1,
+        pct: 5,
+        title: 'น้องพยาบาลกำลังเปิดสมุดรายชื่อ…',
+        sub: 'รวบรวมรายชื่อนักเรียน ม.1–ม.6 และครูบุคลากร',
+      });
+      const rBuf = await fetchStageWithRetry(
+        DB_ROSTER_URL,
+        'กำลังเปิดสมุดรายชื่อ…',
+        1, 4, 10,
+        'เตรียมรายชื่อนักเรียนและครูบุคลากร',
+      );
       const { header, plainBuf } = await decryptEnvelopeToBuffer(rBuf, DB_VAULT_KEY);
       const data = JSON.parse(new TextDecoder().decode(plainBuf));
       buildId = header.buildId || data.buildId || '';
@@ -1412,10 +1617,23 @@ async function loadFastDb() {
     if (cachedAvatars?.buf && cachedAvatars.buildId === buildId) {
       applyAvatarsBuffer(cachedAvatars.buf);
     } else {
-      updateDbLoadStatus('โหลดรายชื่อครบแล้ว · กำลังโหลดรูปภาพ 0%');
-      const aBuf = await fetchStageWithRetry(DB_AVATARS_URL, 'โหลดรายชื่อครบแล้ว · กำลังโหลดรูปภาพ');
+      hadNetworkDownload = true;
+      updateDbLoadStatus('กำลังติดรูปโปรไฟล์ให้ครบทุกคน…');
+      updateCuteLoader({
+        stage: 2,
+        pct: 15,
+        title: 'กำลังติดรูปโปรไฟล์ให้ครบทุกคน…',
+        sub: 'ค้นหาชื่อได้ทันที รูปจะค่อยๆ โผล่มาครบอัตโนมัติ',
+      });
+      const aBuf = await fetchStageWithRetry(
+        DB_AVATARS_URL,
+        'กำลังติดรูปโปรไฟล์น่ารักๆ…',
+        2, 14, 42,
+        'โหลดครั้งเดียวเก็บไว้ในเครื่องถาวร',
+      );
       const { plainBuf } = await decryptEnvelopeToBuffer(aBuf, DB_VAULT_KEY);
       fastIdbSet(AVATARS_IDB_KEY, { buildId, buf: plainBuf });
+      await nextPaint();
       applyAvatarsBuffer(plainBuf);
     }
   }
@@ -1425,13 +1643,46 @@ async function loadFastDb() {
     if (cachedVectors?.buf && cachedVectors.buildId === buildId) {
       applyVectorsBuffer(cachedVectors.buf, cachedCohort, false);
     } else {
-      updateDbLoadStatus('โหลดรูปภาพครบแล้ว · กำลังเตรียมระบบสแกนใบหน้า 0%');
-      const vBuf = await fetchStageWithRetry(DB_VECTORS_URL, 'โหลดรูปภาพครบแล้ว · กำลังเตรียมระบบสแกนใบหน้า');
-      updateDbLoadStatus('กำลังจัดทำดัชนีใบหน้า…');
+      hadNetworkDownload = true;
+      updateDbLoadStatus('รูปมาครบแล้ว · กำลังฝึกจำใบหน้า 106 จุด…');
+      updateCuteLoader({
+        stage: 3,
+        pct: 58,
+        title: 'กำลังฝึกจำใบหน้า 106 จุด…',
+        sub: 'รูปมาครบแล้ว เตรียมระบบสแกนหน้าไวพิเศษ',
+      });
+      const vBuf = await fetchStageWithRetry(
+        DB_VECTORS_URL,
+        'กำลังฝึกจำใบหน้า 106 จุด…',
+        3, 56, 42,
+        'ใกล้เสร็จแล้ว อีกอึดใจเดียว',
+      );
+      updateDbLoadStatus('กำลังจัดทำดัชนีใบหน้าความเร็วสูง…');
+      updateCuteLoader({
+        stage: 3,
+        pct: 99,
+        title: 'กำลังจัดทำดัชนีความเร็วสูง…',
+        sub: 'บันทึกลงเครื่องเพื่อให้ครั้งหน้าเปิดทันที',
+      });
       const { plainBuf } = await decryptEnvelopeToBuffer(vBuf, DB_VAULT_KEY);
       fastIdbSet(VECTORS_IDB_KEY, { buildId, buf: plainBuf });
+      await nextPaint();
       applyVectorsBuffer(plainBuf, null, true);
     }
+  }
+
+  if (hadNetworkDownload) {
+    updateCuteLoader({
+      stage: 3,
+      pct: 100,
+      celebrate: true,
+      title: `พร้อมสแกนครบ ${students.length.toLocaleString('th-TH')} คนแล้ว`,
+      sub: 'บันทึกไว้ในเครื่องเรียบร้อย ครั้งต่อไปเปิดปุ๊บติดทันที',
+    });
+    clearTimeout(cuteHideTimer);
+    cuteHideTimer = setTimeout(() => updateCuteLoader({ hide: true }), 1800);
+  } else {
+    updateCuteLoader({ hide: true });
   }
   return baseStudents;
 }
@@ -1812,19 +2063,28 @@ function setCamStatus(text, state = 'live') {
   box.className = `cam-status ${state}`.trim();
 }
 
+let lastClockText = '';
 function tick() {
   if (document.hidden) return;
   const now = new Date();
-  $('#clock').textContent = `${thaiDate(now)} · ${timeStr(now)}`;
-  $$('.rest-item .dur-txt').forEach((el) => {
-    const m = mins(+el.dataset.start);
-    el.textContent = fmtDur(m);
-    const wrap = el.closest('.dur');
-    if (wrap) {
-      wrap.classList.toggle('long', m >= 60);
-      wrap.classList.toggle('warn', m >= 45 && m < 60);
-    }
-  });
+  const clockTxt = `${thaiDate(now)} · ${timeStr(now)}`;
+  if (clockTxt !== lastClockText) {
+    lastClockText = clockTxt;
+    $('#clock').textContent = clockTxt;
+  }
+  const restBox = $('#restList');
+  if (restBox && restBox.querySelector('.dur-txt')) {
+    $$('.rest-item .dur-txt', restBox).forEach((el) => {
+      const m = mins(+el.dataset.start);
+      const txt = fmtDur(m);
+      if (el.textContent !== txt) el.textContent = txt;
+      const wrap = el.closest('.dur');
+      if (wrap) {
+        wrap.classList.toggle('long', m >= 60);
+        wrap.classList.toggle('warn', m >= 45 && m < 60);
+      }
+    });
+  }
   if (lockedInfo?.open) {
     $('#restDur').textContent = fmtDur(mins(lockedInfo.open.startMs));
   }
@@ -3618,7 +3878,7 @@ async function analyzeCanvasFace(srcCanvas, srcCtx, { forceInstant = false, isPh
   if (veryStrong || verified) {
     const conf = Math.round(Math.max(66, Math.min(99, 55 + best.cos * 45)));
     const modeNote = isUpper ? ' (106 จุด · ช่วงตา/คิ้ว)' : isUnified ? ' (106 จุด · ทั้งหน้า+หู)' : ' (106 จุด · ArcFace)';
-    $('#camHint').textContent = `ยืนยันตัวตนตรงกับ ${best.s.name}${modeNote}`;
+    $('#camHint').textContent = `ยืนยันตัวตนตรงกับ ${best.s._masked || censorName(best.s.name)}${modeNote}`;
 
     if (candidate.code === best.s.code) candidate.n++;
     else candidate = { code: best.s.code, n: 1 };
@@ -3885,11 +4145,12 @@ function selectStudent(s, info) {
   $('#sheet').style.transform = '';
   $('#cam').classList.add('dim');
 
-  $('#stPhoto').src = s.photo || AVATAR_FALLBACK;
-  $('#stPhoto').alt = s.name;
-  $('#stName').textContent = s.name;
+  const maskedName = s._masked || censorName(s.name);
+  $('#stPhoto').src = avatarUrlOf(s);
+  $('#stPhoto').alt = maskedName;
+  $('#stName').textContent = maskedName;
   $('#stMeta').textContent = `รหัส ${s.code} · ${s.room}${s.no ? ` เลขที่ ${s.no}` : ''}`;
-  $('#stAdvisor').textContent = s.advisor ? `${isStaffRoom(s.room) ? 'ตำแหน่ง' : 'ครูที่ปรึกษา'}: ${s.advisor}` : '';
+  $('#stAdvisor').textContent = s.advisor ? `${isStaffRoom(s.room) ? 'ตำแหน่ง' : 'ครูที่ปรึกษา'}: ${censorAdvisor(s.advisor, s.room)}` : '';
 
   const mt = $('#stMatch');
   const isFaceScan = String(info.method || '').startsWith('สแกน');
@@ -4036,7 +4297,7 @@ $('#btnStudentCheckin').addEventListener('click', () => {
   feedback(true);
   const stSnap = locked;
   showSuccessCard({
-    photo: stSnap.photo,
+    photo: avatarUrlOf(stSnap),
     name: stSnap.name,
     meta: `${stSnap.room} · เวลา ${rec.timeIn} น.`,
     title: 'เข้าห้องพยาบาลเรียบร้อย',
@@ -4300,7 +4561,7 @@ $('#recForm').addEventListener('submit', (e) => {
   enqueue(rec);
   const stSnap = locked;
   showSuccessCard({
-    photo: stSnap.photo,
+    photo: avatarUrlOf(stSnap),
     name: stSnap.name,
     meta: `${stSnap.room}${rec.bed ? ` · ${rec.bed}` : ''} · ${rec.type}`,
     title: 'บันทึกเข้าห้องพยาบาลแล้ว',
@@ -4351,14 +4612,14 @@ function checkout(id, exitStatus = '', exitNote = '') {
   const entry = r || rec;
   const stObj = byCode.get(entry.code);
   showSuccessCard({
-    photo: stObj?.photo,
+    photo: avatarUrlOf(stObj),
     name: entry.name,
     meta: `${entry.room || ''} · ออกเวลา ${tOut} น.`,
     title: 'บันทึกออกจากห้องพยาบาลแล้ว',
     badge: `อยู่ในห้อง ${fmtDur(dur)}`,
     mode: 'out',
   });
-  toast(`บันทึกออก ${entry.name} (${fmtDur(dur)})`, 'ok');
+  toast(`บันทึกออก ${censorName(entry.name)} (${fmtDur(dur)})`, 'ok');
   if (locked && locked.code === entry.code) clearStudent(8500);
   renderRest();
   renderHistory();
@@ -4399,7 +4660,7 @@ function renderRest() {
       return `
         <button type="button" class="bed-tile bed-${b.gender} busy ${lvl}" style="--bed-row:${b.num}" data-open-id="${esc(occ.id)}" title="${b.label} · แตะเพื่อดูรายละเอียดหรือบันทึกออก">
           <b>${lblHtml}<span class="bed-dur ${lvl}">${shortDur}</span></b>
-          <span class="bed-who">${esc(s?._short || occ.name)}</span>
+          <span class="bed-who">${esc(s?._short || censorShortName(occ.name))}</span>
           <i class="bed-bar" aria-hidden="true"><em style="width:${pct}%"></em></i>
         </button>`;
     }
@@ -4443,9 +4704,9 @@ function renderRest() {
     if (r.supplies) subParts.push(`เวชภัณฑ์: ${r.supplies}`);
     return `
       <div class="rest-item ${isPending ? 'pending-clinical' : ''}" data-detail="${esc(r.id)}">
-        <img src="${s?.photo || AVATAR_FALLBACK}" alt="" width="52" height="52">
+        <img src="${avatarUrlOf(s)}" alt="" width="52" height="52" decoding="async">
         <div>
-          <div class="nm">${seqTag} ${esc(r.name)} ${bedTag} ${typeTag} ${carry}</div>
+          <div class="nm">${seqTag} ${esc(s?._masked || censorName(r.name))} ${bedTag} ${typeTag} ${carry}</div>
           <div class="sub">${esc(subParts.join(' · '))}</div>
         </div>
         <div class="side">
@@ -4707,11 +4968,11 @@ function renderHistory() {
 
     return `
       <button type="button" class="hist-card" data-rec-id="${esc(r.id)}">
-        <img src="${s?.photo || AVATAR_FALLBACK}" alt="" width="46" height="46" loading="lazy">
+        <img src="${avatarUrlOf(s)}" alt="" width="46" height="46" loading="lazy" decoding="async">
         <div>
           <div class="h-top">
             ${seq ? `<span class="tag seq">ลำดับที่ ${seq}</span>` : ''}
-            <span class="h-name">${esc(r.name)}</span>
+            <span class="h-name">${esc(s?._masked || censorName(r.name))}</span>
             <span class="muted sm">${esc(r.room)}</span>
             ${r.date !== today ? `<span class="tag">${esc(r.date)}</span>` : ''}
           </div>
@@ -4726,11 +4987,12 @@ function renderHistory() {
         </div>
       </button>`;
   }).join('');
-
-  $$('[data-rec-id]', box).forEach((btn) => {
-    btn.addEventListener('click', () => openDetailModal(btn.dataset.recId));
-  });
 }
+
+$('#historyList')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-rec-id]');
+  if (btn) openDetailModal(btn.dataset.recId);
+});
 
 function syncRangeButtons() {
   $$('#dateRangeSeg button').forEach((b) => b.classList.toggle('active', !histDate && b.dataset.range === histRange));
@@ -4749,7 +5011,11 @@ $('#historyDate').addEventListener('change', () => {
   syncRangeButtons();
   renderHistory();
 });
-$('#historySearch').addEventListener('input', renderHistory);
+let histSearchRaf = 0;
+$('#historySearch').addEventListener('input', () => {
+  cancelAnimationFrame(histSearchRaf);
+  histSearchRaf = requestAnimationFrame(renderHistory);
+});
 $$('#statusFilters button').forEach((b) => {
   b.addEventListener('click', () => {
     histFilter = b.dataset.filter;
@@ -4768,13 +5034,14 @@ function openDetailModal(id, editMode = false) {
   if (!rec) return;
   const seq = getVisitSeq(rec.id);
   const s = byCode.get(rec.code);
+  const recMaskedName = s?._masked || censorName(rec.name);
   const open = getOpen()[id];
   const isActive = Boolean(open || !rec.timeOut);
   const body = $('#detailBody');
 
   if (editMode) {
     const isPending = !rec.type || rec.type === 'รอลงอาการ';
-    $('#detailTitle').textContent = isPending ? `ลงอาการ / จ่ายยา: ${rec.name}` : 'แก้ไขรายละเอียดการดูแล';
+    $('#detailTitle').textContent = isPending ? `ลงอาการ / จ่ายยา: ${recMaskedName}` : 'แก้ไขรายละเอียดการดูแล';
     const curTypes = new Set(String(rec.type || '').split(',').map((x) => x.trim()).filter((x) => x && x !== 'รอลงอาการ'));
     const curRefs = new Set(String(rec.referral || '').split(',').map((x) => x.trim()).filter(Boolean));
     const curSyms = new Set(String(rec.symptom || '').split(',').map((x) => x.trim()).filter(Boolean));
@@ -4800,9 +5067,9 @@ function openDetailModal(id, editMode = false) {
     body.innerHTML = `
       <form id="editRecForm">
         <div class="detail-hero" style="margin-bottom:10px">
-          <img src="${s?.photo || AVATAR_FALLBACK}" alt="" width="54" height="54">
+          <img src="${avatarUrlOf(s)}" alt="" width="54" height="54" decoding="async">
           <div>
-            <div class="st-name" style="font-size:16.5px">${seq ? `<span class="tag seq" style="margin-right:6px">ลำดับที่ ${seq}</span>` : ''}${esc(rec.name)}</div>
+            <div class="st-name" style="font-size:16.5px">${seq ? `<span class="tag seq" style="margin-right:6px">ลำดับที่ ${seq}</span>` : ''}${esc(recMaskedName)}</div>
             <div class="st-meta">รหัส ${esc(rec.code)} · ${esc(rec.room)} · เข้า ${esc(rec.timeIn || '-')} น.</div>
           </div>
         </div>
@@ -4977,11 +5244,11 @@ function openDetailModal(id, editMode = false) {
 
   body.innerHTML = `
     <div class="detail-hero">
-      <img src="${s?.photo || AVATAR_FALLBACK}" alt="" width="64" height="64">
+      <img src="${avatarUrlOf(s)}" alt="" width="64" height="64" decoding="async">
       <div>
-        <div class="st-name">${seq ? `<span class="tag seq" style="margin-right:6px">ลำดับที่ ${seq}</span>` : ''}${esc(rec.name)}</div>
+        <div class="st-name">${seq ? `<span class="tag seq" style="margin-right:6px">ลำดับที่ ${seq}</span>` : ''}${esc(recMaskedName)}</div>
         <div class="st-meta">รหัส ${esc(rec.code)} · ${esc(rec.room)} · วันที่ ${esc(thaiFullFromISO(rec.date))}</div>
-        ${(rec.advisor || s?.advisor) ? `<div class="st-advisor">${isStaffRoom(rec.room || s?.room) ? 'ตำแหน่ง' : 'ครูที่ปรึกษา'}: ${esc(rec.advisor || s?.advisor)}</div>` : ''}
+        ${(rec.advisor || s?.advisor) ? `<div class="st-advisor">${isStaffRoom(rec.room || s?.room) ? 'ตำแหน่ง' : 'ครูที่ปรึกษา'}: ${esc(censorAdvisor(rec.advisor || s?.advisor, rec.room || s?.room))}</div>` : ''}
       </div>
     </div>
 
@@ -5041,7 +5308,7 @@ function openDetailModal(id, editMode = false) {
   $('#btnDlgEdit').addEventListener('click', () => openDetailModal(id, true));
   $('#btnDlgPass').addEventListener('click', () => { detailDlg.close(); openPassModal(rec); });
   $('#btnDlgDelete').addEventListener('click', () => {
-    if (!confirm(`ยืนยันการลบรายการของ ${rec.name} (${rec.timeIn} น.)?`)) return;
+    if (!confirm(`ยืนยันการลบรายการของ ${recMaskedName} (${rec.timeIn} น.)?`)) return;
     const recs = getRecords().filter((x) => x.id !== id);
     saveRecords(recs);
     const o = getOpen();
@@ -5062,10 +5329,11 @@ $('#btnClosePass').addEventListener('click', () => passDlg.close());
 
 function openPassModal(rec) {
   const seq = getVisitSeq(rec.id);
+  const maskedPassName = censorName(rec.name);
   const slipText = [
     'ใบรับรองการเข้าใช้ห้องพยาบาล โรงเรียนนิคมวิทยา',
     `วันที่: ${thaiFullFromISO(rec.date)}${seq ? ` (ลำดับที่ ${seq} ของวัน)` : ''}`,
-    `นักเรียน: ${rec.name} (รหัส ${rec.code}) ชั้น ${rec.room}`,
+    `นักเรียน: ${maskedPassName} (รหัส ${rec.code}) ชั้น ${rec.room}`,
     `เวลาเข้า: ${rec.timeIn} น. | เวลาออก: ${rec.timeOut || timeStr()} น. (รวม ${fmtDur(rec.duration || 0)})`,
     `รายการ: ${rec.type}${rec.symptom ? ` · อาการ: ${rec.symptom}` : ''}`,
     rec.medicine ? `ยาที่ได้รับ: ${rec.medicine}` : '',
@@ -5082,7 +5350,7 @@ function openPassModal(rec) {
       </div>
       <div class="pass-grid">
         <div class="pass-row"><span>วันที่${seq ? ' / ลำดับ' : ''}</span><b>${esc(thaiFullFromISO(rec.date))}${seq ? ` · ลำดับที่ ${seq}` : ''}</b></div>
-        <div class="pass-row"><span>ชื่อ-สกุล</span><b>${esc(rec.name)}</b></div>
+        <div class="pass-row"><span>ชื่อ-สกุล</span><b>${esc(maskedPassName)}</b></div>
         <div class="pass-row"><span>เลขประจำตัว / ชั้น</span><b>${esc(rec.code)} · ${esc(rec.room)}</b></div>
         <div class="pass-row"><span>เวลาเข้า – ออก</span><b>${esc(rec.timeIn)} น. – ${esc(rec.timeOut || timeStr())} น. (${fmtDur(rec.duration || 0)})</b></div>
         <div class="pass-row"><span>รายการ / อาการ</span><b>${esc(rec.type)}${rec.symptom ? ` (${esc(rec.symptom)})` : ''}</b></div>
@@ -5513,16 +5781,20 @@ function renderSearch() {
   box.innerHTML = hits.length
     ? hits.map((s, idx) => `
       <button type="button" class="sr-item ${idx === 0 ? 'active' : ''}" role="option" data-code="${esc(s.code)}">
-        <img src="${s.photo || AVATAR_FALLBACK}" alt="" width="42" height="42" loading="lazy">
+        <img src="${avatarUrlOf(s)}" alt="" width="42" height="42" loading="lazy" decoding="async">
         <div>
-          <b>${esc(s.name)}</b>
+          <b>${esc(s._masked || censorName(s.name))}</b>
           <span class="muted sm">รหัส ${esc(s.code)} · ${esc(s.room)}${s.no ? ` เลขที่ ${s.no}` : ''}</span>
         </div>
       </button>`).join('')
     : '<div class="sr-empty">ไม่พบรายชื่อที่ค้นหา</div>';
   box.classList.remove('hidden');
-  $$('[data-code]', box).forEach((el) => el.addEventListener('click', () => pickFromSearch(el.dataset.code)));
 }
+
+$('#searchResults')?.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-code]');
+  if (el) pickFromSearch(el.dataset.code);
+});
 
 function pickFromSearch(code) {
   if (isStudentMode()) return;
@@ -5536,7 +5808,11 @@ function pickFromSearch(code) {
   selectStudent(s, { method: 'ค้นหาชื่อ' });
 }
 
-$('#search').addEventListener('input', renderSearch);
+let mainSearchRaf = 0;
+$('#search').addEventListener('input', () => {
+  cancelAnimationFrame(mainSearchRaf);
+  mainSearchRaf = requestAnimationFrame(renderSearch);
+});
 $('#search').addEventListener('focus', () => { if ($('#search').value.trim()) renderSearch(); });
 $('#search').addEventListener('keydown', (e) => {
   const items = $$('#searchResults .sr-item');
@@ -5615,8 +5891,13 @@ function studentGrade(room) {
 
 let adminRoomFilter = 'all';
 let adminStudentLimit = 100;
+let lastFilteredCount = 0;
 
 function renderAdminGradeFilters() {
+  const sig = `${students.length}|${currentDbSig}|${Object.keys(getCustomStudents()).length}|${adminGradeFilter}|${adminRoomFilter}`;
+  if (sig === lastAdminFilterSig) return;
+  lastAdminFilterSig = sig;
+
   const counts = new Map();
   counts.set(STAFF_CATEGORY, 0);
   for (const s of students) {
@@ -5625,7 +5906,7 @@ function renderAdminGradeFilters() {
   }
   const grades = [...counts.keys()]
     .filter((g) => g !== STAFF_CATEGORY)
-    .sort((a, b) => a.localeCompare(b, 'th', { numeric: true }));
+    .sort((a, b) => TH_COLLATOR.compare(a, b));
   grades.push(STAFF_CATEGORY);
   if (adminGradeFilter !== 'all' && !counts.has(adminGradeFilter)) adminGradeFilter = 'all';
   const box = $('#adminGradeFilters');
@@ -5633,12 +5914,6 @@ function renderAdminGradeFilters() {
     `<button type="button" class="${adminGradeFilter === 'all' ? 'active' : ''}" data-gf="all">ทั้งหมด (${students.length})</button>`,
     ...grades.map((g) => `<button type="button" class="${adminGradeFilter === g ? 'active' : ''}" data-gf="${esc(g)}">${esc(g)} (${counts.get(g) || 0})</button>`),
   ].join('');
-  $$('[data-gf]', box).forEach((b) => b.addEventListener('click', () => {
-    adminGradeFilter = b.dataset.gf;
-    adminRoomFilter = 'all';
-    adminStudentLimit = 100;
-    renderAdminStudents();
-  }));
 
   const rbox = $('#adminRoomFilters');
   if (rbox) {
@@ -5658,7 +5933,7 @@ function renderAdminGradeFilters() {
           const ib = STAFF_ROOM_ORDER.indexOf(b);
           if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
         }
-        return a.localeCompare(b, 'th', { numeric: true });
+        return TH_COLLATOR.compare(a, b);
       });
       if (adminRoomFilter !== 'all' && !rCounts.has(adminRoomFilter)) adminRoomFilter = 'all';
       rbox.hidden = rooms.length <= 1;
@@ -5667,47 +5942,67 @@ function renderAdminGradeFilters() {
         `<button type="button" class="${adminRoomFilter === 'all' ? 'active' : ''}" data-rf="all">${allLbl} (${counts.get(adminGradeFilter) || 0})</button>`,
         ...rooms.map((rm) => `<button type="button" class="${adminRoomFilter === rm ? 'active' : ''}" data-rf="${esc(rm)}">${esc(rm)} (${rCounts.get(rm)})</button>`),
       ].join('');
-      $$('[data-rf]', rbox).forEach((b) => b.addEventListener('click', () => {
-        adminRoomFilter = b.dataset.rf;
-        adminStudentLimit = 100;
-        renderAdminStudents();
-      }));
     }
   }
 }
 
+$('#adminGradeFilters')?.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-gf]');
+  if (!b) return;
+  adminGradeFilter = b.dataset.gf;
+  adminRoomFilter = 'all';
+  adminStudentLimit = 100;
+  renderAdminStudents();
+});
+
+$('#adminRoomFilters')?.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-rf]');
+  if (!b) return;
+  adminRoomFilter = b.dataset.rf;
+  adminStudentLimit = 100;
+  renderAdminStudents();
+});
+
 function renderAdminStudents() {
+  adminStudentsDirty = false;
   renderAdminGradeFilters();
   const box = $('#adminStudentList');
   if (!rosterReady && !students.length) {
-    $('#adminStudentSummary').textContent = dbLoadStatus;
-    box.innerHTML = `<div class="empty"><svg class="ic"><use href="#i-users"/></svg><span id="dbLoadingBanner">${esc(dbLoadStatus)}</span></div>`;
+    $('#adminStudentSummary').textContent = '';
+    box.innerHTML = '';
     return;
   }
   const q = $('#adminStudentSearch').value.trim().toLowerCase();
   const hasFaceCount = (s) => s.d.length || (!dbReady ? (s._nf || 0) : 0);
-  const filtered = students.filter((s) => {
-    if (adminGradeFilter !== 'all' && studentGrade(s.room) !== adminGradeFilter) return false;
-    if (adminRoomFilter !== 'all' && s.room !== adminRoomFilter) return false;
-    if (adminStudentFilter === 'custom' && !s.custom) return false;
-    if (adminStudentFilter === 'noface' && hasFaceCount(s) > 0) return false;
-    if (adminStudentFilter === 'allergy' && !s.allergy && !s.chronic) return false;
-    if (q && !s._q.includes(q)) return false;
-    return true;
-  });
+  let withFace = 0;
+  let staffCount = 0;
+  const filtered = [];
+  for (let i = 0; i < students.length; i++) {
+    const s = students[i];
+    const fc = hasFaceCount(s);
+    if (fc > 0) withFace++;
+    const isSt = isStaffRoom(s.room);
+    if (isSt) staffCount++;
+    if (adminGradeFilter !== 'all' && studentGrade(s.room) !== adminGradeFilter) continue;
+    if (adminRoomFilter !== 'all' && s.room !== adminRoomFilter) continue;
+    if (adminStudentFilter === 'custom' && !s.custom) continue;
+    if (adminStudentFilter === 'noface' && fc > 0) continue;
+    if (adminStudentFilter === 'allergy' && !s.allergy && !s.chronic) continue;
+    if (q && !s._q.includes(q)) continue;
+    filtered.push(s);
+  }
+  lastFilteredCount = filtered.length;
 
-  const withFace = students.filter((s) => hasFaceCount(s) > 0).length;
-  const staffCount = students.filter((s) => isStaffRoom(s.room)).length;
   const customCount = Object.values(getCustomStudents()).filter((x) => !x._deleted).length;
   const showCount = Math.min(filtered.length, adminStudentLimit);
   $('#adminStudentSummary').textContent = !dbReady
-    ? dbLoadStatus
+    ? `ทั้งหมด ${students.length} คน (ครู/บุคลากร ${staffCount} คน) · ${dbLoadStatus}`
     : `ทั้งหมด ${students.length} คน (ครู/บุคลากร ${staffCount} คน) · มีใบหน้า ${withFace} คน · เพิ่ม/แก้ไขเอง ${customCount} คน (แสดง ${showCount} จาก ${filtered.length} คน)`;
 
   const slice = filtered.slice(0, adminStudentLimit);
   if (!slice.length) {
     if (!rosterReady) {
-      box.innerHTML = `<div class="empty"><svg class="ic"><use href="#i-users"/></svg><span id="dbLoadingBanner">${esc(dbLoadStatus)}</span></div>`;
+      box.innerHTML = '';
       return;
     }
     if (adminGradeFilter === STAFF_CATEGORY && !q) {
@@ -5717,17 +6012,14 @@ function renderAdminStudents() {
           <span>ยังไม่มีรายชื่อครูหรือบุคลากรในระบบ</span>
           <button type="button" class="btn sm primary" id="btnEmptyAddStaff" style="margin-top:6px"><svg class="ic"><use href="#i-plus"/></svg>เพิ่มครู / บุคลากรและเก็บใบหน้า</button>
         </div>`;
-      $('#btnEmptyAddStaff')?.addEventListener('click', () => openStudentModal(null, 'staff'));
       return;
     }
     box.innerHTML = '<div class="empty"><svg class="ic"><use href="#i-users"/></svg><span>ไม่พบรายชื่อที่ค้นหา</span></div>';
     return;
   }
 
-  const loadingTop = !dbReady
-    ? `<div class="st-row" style="justify-content:center;background:#eef8f6;border-color:#b8e1da"><div id="dbLoadingBanner" class="sub" style="color:#0f5c52;font-weight:600">${esc(dbLoadStatus)}</div></div>`
-    : '';
-  let html = loadingTop + slice.map((s) => {
+  const avCls = !avatarsReady ? ' class="av-pending"' : '';
+  let html = slice.map((s) => {
     const fc = hasFaceCount(s);
     const faceTag = fc
       ? `<span class="tag ok">${fc} มุมใบหน้า</span>`
@@ -5737,10 +6029,10 @@ function renderAdminStudents() {
     const allergyTag = (s.allergy || s.chronic) ? '<span class="tag warn">แพ้ยา/โรค</span>' : '';
     return `
       <div class="st-row">
-        <img src="${s.photo || AVATAR_FALLBACK}" alt="" width="46" height="46" loading="lazy">
+        <img${avCls} src="${avatarUrlOf(s)}" alt="" width="46" height="46" loading="lazy" decoding="async">
         <div>
-          <div class="nm">${esc(s.name)} ${staffTag} ${faceTag} ${customTag} ${allergyTag}</div>
-          <div class="sub">รหัส ${esc(s.code)} · ${esc(s.room)}${s.no ? ` เลขที่ ${s.no}` : ''}${s.advisor ? ` · ${esc(s.advisor)}` : ''}</div>
+          <div class="nm">${esc(s._masked || censorName(s.name))} ${staffTag} ${faceTag} ${customTag} ${allergyTag}</div>
+          <div class="sub">รหัส ${esc(s.code)} · ${esc(s.room)}${s.no ? ` เลขที่ ${s.no}` : ''}${s.advisor ? ` · ${esc(censorAdvisor(s.advisor, s.room))}` : ''}</div>
         </div>
         <div class="acts">
           <button type="button" class="btn xs" data-edit-st="${esc(s.code)}"><svg class="ic"><use href="#i-edit"/></svg>แก้ไข / เก็บหน้า</button>
@@ -5757,21 +6049,32 @@ function renderAdminStudents() {
       </div>`;
   }
   box.innerHTML = html;
-
-  $$('[data-edit-st]', box).forEach((b) => {
-    b.addEventListener('click', () => openStudentModal(b.dataset.editSt));
-  });
-  $('#btnMoreStudents')?.addEventListener('click', () => {
-    adminStudentLimit += 100;
-    renderAdminStudents();
-  });
-  $('#btnAllStudents')?.addEventListener('click', () => {
-    adminStudentLimit = filtered.length;
-    renderAdminStudents();
-  });
 }
 
-$('#adminStudentSearch').addEventListener('input', () => { adminStudentLimit = 100; renderAdminStudents(); });
+$('#adminStudentList')?.addEventListener('click', (e) => {
+  const editBtn = e.target.closest('[data-edit-st]');
+  if (editBtn) { openStudentModal(editBtn.dataset.editSt); return; }
+  if (e.target.closest('#btnMoreStudents')) {
+    adminStudentLimit += 100;
+    renderAdminStudents();
+    return;
+  }
+  if (e.target.closest('#btnAllStudents')) {
+    adminStudentLimit = Math.max(100, lastFilteredCount);
+    renderAdminStudents();
+    return;
+  }
+  if (e.target.closest('#btnEmptyAddStaff')) {
+    openStudentModal(null, 'staff');
+  }
+});
+
+let adminSearchRaf = 0;
+$('#adminStudentSearch').addEventListener('input', () => {
+  adminStudentLimit = 100;
+  cancelAnimationFrame(adminSearchRaf);
+  adminSearchRaf = requestAnimationFrame(renderAdminStudents);
+});
 $$('#adminStudentFilters button').forEach((b) => {
   b.addEventListener('click', () => {
     adminStudentFilter = b.dataset.sf;
@@ -6713,7 +7016,7 @@ function updateEnrollUI() {
   $('#btnEnrollClearFaces').classList.toggle('hidden', enrollDescriptors.length === 0);
 }
 
-const KNOWN_PREFIXES = ['ว่าที่ร้อยตรีหญิง', 'ว่าที่ร้อยตรี', 'ว่าที่ ร.ต.หญิง', 'ว่าที่ ร.ต.', 'รอง ผอ.', 'นางสาว', 'เด็กชาย', 'เด็กหญิง', 'Miss', 'Ms.', 'Mr.', 'นาย', 'นาง', 'ครู', 'ผอ.'];
+const KNOWN_PREFIXES = NAME_PREFIXES;
 const STUDENT_PREFIXES = ['นาย', 'นางสาว', 'เด็กชาย', 'เด็กหญิง'];
 const STAFF_PREFIXES = ['นาย', 'นางสาว', 'นาง', 'ว่าที่ ร.ต.', 'ว่าที่ ร.ต.หญิง', 'ครู', 'Miss'];
 const STUDENT_ROOM_CHIPS = ['ม.1/', 'ม.2/', 'ม.3/', 'ม.4/', 'ม.5/', 'ม.6/'];
@@ -7587,7 +7890,7 @@ function showSuccessCard({ photo, name, meta, title, badge, mode = 'in' }) {
   clearTimeout(successTimer);
   $('#successPhoto').src = photo || AVATAR_FALLBACK;
   $('#successTitle').textContent = title || 'บันทึกสำเร็จ';
-  $('#successName').textContent = name || '';
+  $('#successName').textContent = censorName(name || '');
   $('#successMeta').textContent = meta || '';
   const badgeEl = $('#successBadge');
   badgeEl.textContent = badge || '';
@@ -7640,8 +7943,8 @@ function renderCmdPalette() {
         items.push({
           kind: 'open',
           id: r.id,
-          photo: s?.photo || AVATAR_FALLBACK,
-          title: r.name,
+          photo: avatarUrlOf(s),
+          title: s?._masked || censorName(r.name),
           sub: `${r.room} · เข้า ${normalizeTime(r.timeIn)} น.${r.bed ? ` · ${r.bed}` : ''}`,
           badge: fmtDur(mins(r.startMs)),
         });
@@ -7665,8 +7968,8 @@ function renderCmdPalette() {
         items.push({
           kind: 'student',
           code: s.code,
-          photo: s.photo || AVATAR_FALLBACK,
-          title: s.name,
+          photo: avatarUrlOf(s),
+          title: s._masked || censorName(s.name),
           sub: `รหัส ${s.code} · ${s.room}${s.no ? ` เลขที่ ${s.no}` : ''}`,
           badge: occ ? 'อยู่ในห้อง' : '',
         });
